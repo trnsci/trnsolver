@@ -287,7 +287,11 @@ def _ff_cols(X: torch.Tensor, Y: torch.Tensor | None, exact: bool) -> torch.Tens
     except (OverflowError, ValueError):
         return _ff_cols_loop(X, Y, exact)
     d = d.to(device=_HOST, dtype=torch.float64)
-    return d.sqrt() if Y is None else d  # sqrt is correctly rounded, as math.sqrt
+    if Y is None:
+        # math.sqrt, as the loop takes: torch's float64 sqrt need not be
+        # correctly rounded on every host (Linux CI differed in the last bit).
+        return torch.tensor([math.sqrt(v) for v in d.tolist()], dtype=torch.float64)
+    return d
 
 
 def _ff_cols_loop(X: torch.Tensor, Y: torch.Tensor | None, exact: bool) -> torch.Tensor:
