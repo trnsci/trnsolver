@@ -154,7 +154,7 @@ class TestCorrectness:
     def test_missing_trnblas_fp64(self, monkeypatch):
         monkeypatch.setitem(sys.modules, "trnblas.fp64", None)
         u = torch.ones(8)
-        with pytest.raises(ImportError, match="trnblas >= 0.14"):
+        with pytest.raises(ImportError, match="trnblas >= 0.16"):
             iterative._inner(u, u, "ff")
         # The other modes do not touch trnblas.
         assert iterative._inner(u, u, "pairwise") == 8.0
@@ -357,3 +357,132 @@ class TestAuto:
             assert P.reduction == r and P._Qpad is not None
             V = torch.randn(300, 3, generator=torch.Generator().manual_seed(20))
             assert torch.equal(P(V), Pp(V))
+
+
+# ── Column-batched block reductions (trnsolver#159, trnblas#145) ─────────────
+
+
+def _bits(t):
+    return t.contiguous().view(torch.int64)
+
+
+def _cols_equal(X, Y, exact):
+    """_ff_cols through dot_cols / nrm2_cols equals the per-column loop bitwise."""
+    a, b = block._ff_cols(X, Y, exact), block._ff_cols_loop(X, Y, exact)
+    return (
+        a.dtype == b.dtype == torch.float64
+        and a.shape == b.shape
+        and torch.equal(_bits(a), _bits(b))
+    )
+
+
+class TestColumnBatched:
+    """``_ff_cols`` takes trnblas.fp64.dot_cols / nrm2_cols (trnblas >= 0.16):
+    one launch for all R columns, each column the per-column loop's bits."""
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64], ids=["real", "complex"])
+    @pytest.mark.parametrize("n,R", [(1, 1), (127, 2), (128, 33), (8193, 5), (100_000, 33)])
+    def test_bitwise_equals_loop(self, n, R, dtype):
+        g = torch.Generator().manual_seed(n + R)
+        X = torch.randn(n, R, generator=g, dtype=dtype)
+        Y = torch.randn(n, R, generator=g, dtype=dtype)
+        for exact in (False, True):
+            assert _cols_equal(X, Y, exact), ("dot", exact)
+            assert _cols_equal(X, None, exact), ("nrm2", exact)
+
+    def test_edge_columns_bitwise(self):
+        # zeros, -0, subnormals, a 1e30 column (fp32 squares overflow; the
+        # exact arm refuses it, so the block takes the loop's fallback), and
+        # inf / nan columns (nan out).
+        g = torch.Generator().manual_seed(23)
+        X = torch.randn(3001, 7, generator=g)
+        X[:, 0] = 0.0
+        X[:, 1] = -0.0
+        X[:, 2] = torch.finfo(torch.float32).tiny / 8
+        X[:, 3] *= 1e30
+        X[17, 4] = float("inf")
+        X[18, 5] = float("nan")
+        Y = torch.randn(3001, 7, generator=g)
+        for exact in (False, True):
+            assert _cols_equal(X, Y, exact), ("dot", exact)
+            assert _cols_equal(X, None, exact), ("nrm2", exact)
+            assert _cols_equal(Y, X, exact), ("dot swapped", exact)
+
+    def test_empty_and_views(self):
+        for shape in ((0, 3), (5, 0)):
+            for exact in (False, True):
+                assert _cols_equal(torch.zeros(shape), torch.zeros(shape), exact)
+                assert _cols_equal(torch.zeros(shape), None, exact)
+        g = torch.Generator().manual_seed(24)
+        Xc = torch.randn(5, 2001, generator=g, dtype=torch.complex64).T  # strided view
+        Yc = torch.randn(2001, 5, generator=g, dtype=torch.complex64)
+        assert not Xc.is_contiguous()
+        for exact in (False, True):
+            assert _cols_equal(Xc, Yc, exact) and _cols_equal(Xc, None, exact)
+
+    def test_complex_interleave(self):
+        # Column j of the real operand is _flat_real(X[:, j]): (re, im) pairs.
+        X = torch.randn(9, 4, generator=torch.Generator().manual_seed(25), dtype=torch.complex64)
+        Xr = block._cols_real(X)
+        assert Xr.shape == (18, 4)
+        for j in range(4):
+            assert torch.equal(Xr[:, j], block._flat_real(X[:, j].contiguous()))
+        Xf = torch.randn(9, 4)
+        assert block._cols_real(Xf) is Xf
+
+    def test_one_launch_per_block(self, monkeypatch):
+        calls = []
+
+        def counted(name):
+            f = getattr(fp64, name)
+
+            def g(*a, **k):
+                calls.append((name, k.get("accumulate", "accurate")))
+                return f(*a, **k)
+
+            return g
+
+        def refuse(*a, **k):
+            raise AssertionError("per-column trnblas.fp64 call on the batched path")
+
+        for name in ("dot_cols", "nrm2_cols"):
+            monkeypatch.setattr(fp64, name, counted(name))
+        monkeypatch.setattr(fp64, "dot", refuse)
+        monkeypatch.setattr(fp64, "nrm2", refuse)
+        g = torch.Generator().manual_seed(26)
+        X, Y = torch.randn(4099, 33, generator=g), torch.randn(4099, 33, generator=g)
+        block._cdot_and_norm(X, Y, "ff")
+        assert calls == [("dot_cols", "accurate"), ("nrm2_cols", "accurate")]
+        calls.clear()
+        block._cdot_and_norm(X, Y, "exact")
+        assert calls == [("dot_cols", "exact"), ("dot_cols", "exact")]
+        calls.clear()
+        block._cdot(X.double(), Y.double(), "ff")  # float64 data: the loop, no trnblas call
+        assert calls == []
+
+    def test_fallback_without_dot_cols(self, monkeypatch):
+        # trnblas < 0.16: the per-column loop, the same bits.
+        g = torch.Generator().manual_seed(27)
+        X, Y = torch.randn(5003, 6, generator=g), torch.randn(5003, 6, generator=g)
+        want = {e: (block._ff_cols(X, Y, e), block._ff_cols(X, None, e)) for e in (False, True)}
+        monkeypatch.delattr(fp64, "dot_cols")
+        for e in (False, True):
+            d, nr = block._ff_cols(X, Y, e), block._ff_cols(X, None, e)
+            assert torch.equal(_bits(d), _bits(want[e][0])) and torch.equal(
+                _bits(nr), _bits(want[e][1])
+            )
+
+    @pytest.mark.parametrize("red", ["ff", "exact"])
+    def test_cg_block_bitwise_equals_loop(self, monkeypatch, red):
+        # The CPU stand-in for the device check: the same X bits (sha_X) as the
+        # per-column loop, end to end through block CG with a preconditioner.
+        K, A = _gp(1500)
+        A = A.float()
+        B = torch.randn(1500, 33, generator=torch.Generator().manual_seed(28))
+        L = trnsolver.pivoted_cholesky(lambda: torch.diagonal(K).clone(), lambda i: K[i], 32)
+        M = trnsolver.PivotedLowRankPreconditioner(L.float(), 1e-1, apply="projected")
+        X1, f1 = trnsolver.cg_block(A, B, M=M, tol=1e-6, maxiter=30, reduction=red)
+        monkeypatch.setattr(block, "_ff_cols", block._ff_cols_loop)
+        X2, f2 = trnsolver.cg_block(A, B, M=M, tol=1e-6, maxiter=30, reduction=red)
+        assert f1["iterations"] == f2["iterations"] > 3
+        assert torch.equal(X1.view(torch.int32), X2.view(torch.int32))

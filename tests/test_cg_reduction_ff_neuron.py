@@ -1,6 +1,6 @@
 """Hardware checks for reduction="ff" / "exact" / "auto" (trnsci/trnsci#169).
 
-Run on Trn2 (TorchNeuron, trnblas >= 0.14):
+Run on Trn2 (TorchNeuron, trnblas >= 0.16):
 
     pytest tests/test_cg_reduction_ff_neuron.py -v -m neuron -s
 
@@ -8,7 +8,9 @@ CPU contracts are in test_cg_reduction_ff.py. Here:
 
 - the device ``_inner`` / ``_norm`` / ``_cdot`` / ``_col_norm`` under ``"ff"``
   and ``"exact"`` give the CPU reference's bits (trnblas's kernels equal
-  their reference on Trn2 window 7, so trnsolver's wiring must keep that);
+  their reference on Trn2 window 7, so trnsolver's wiring must keep that),
+  and the column-batched block reductions (``dot_cols`` / ``nrm2_cols``,
+  trnsolver#159) give the per-column loop's bits;
 - ``cg`` with ``"ff"`` / ``"exact"`` on the device repeats bitwise, takes
   host64's iterations and reaches the same fp64 forward error;
 - LNC=1 vs LNC=2 (gated, ``TRNSOLVER_TEST_LNC=1``, whole chip): the timing
@@ -72,6 +74,24 @@ def test_block_reductions_device_equal_cpu(red):
     Xd, Yd = X.to(DEV), Y.to(DEV)
     assert torch.equal(block._cdot(Xd, Yd, red).cpu(), block._cdot(X, Y, red))
     assert torch.equal(block._col_norm(Xd, red).cpu(), block._col_norm(X, red))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64], ids=["real", "complex"])
+@pytest.mark.parametrize("red", ["ff", "exact"])
+def test_block_reductions_batched_equal_loop_on_device(red, dtype):
+    # trnsolver#159: _ff_cols through trnblas.fp64.dot_cols / nrm2_cols (one
+    # launch for R columns) gives the per-column loop's bits on the device.
+    n, R = 100003, 33
+    g = torch.Generator().manual_seed(5)
+    Xd = torch.randn(n, R, generator=g, dtype=dtype).to(DEV)
+    Yd = torch.randn(n, R, generator=g, dtype=dtype).to(DEV)
+    exact = red == "exact"
+    for Y in (Yd, None):
+        a = block._ff_cols(Xd, Y, exact)
+        b = block._ff_cols_loop(Xd, Y, exact)
+        assert torch.equal(a.view(torch.int64), b.view(torch.int64)), (
+            "dot" if Y is not None else "nrm2"
+        )
 
 
 def _banded(n, noise=0.05):

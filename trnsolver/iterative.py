@@ -287,7 +287,7 @@ def cg(
             rounded dot (trnblas.fp64's integer arm; at most 1.5x ``"ff"``'s
             cost through n = 1e6). Every mode but ``"device"`` gives the
             same result at any LNC split. ``"ff"``, ``"exact"`` and
-            ``"auto"`` use trnblas >= 0.14 (a runtime dependency). ``None``
+            ``"auto"`` use trnblas >= 0.16 (a runtime dependency). ``None``
             reads ``TRNSOLVER_CG_REDUCTION``. Host tensors are multiplied in
             float64 in the pairwise / host64 / device modes; ``"ff"`` /
             ``"exact"`` take the working dtype on both sides.

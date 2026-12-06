@@ -174,8 +174,8 @@ def _fp64_module():
         fp64 = importlib.import_module("trnblas.fp64")
     except ImportError as exc:  # trnblas < 0.14 has no fp64 module
         raise ImportError(
-            'reduction="ff" / "exact" / "auto" need trnblas >= 0.14 (trnblas.fp64); '
-            "pip install 'trnblas>=0.14'"
+            'reduction="ff" / "exact" / "auto" need trnblas >= 0.16 (trnblas.fp64); '
+            "pip install 'trnblas>=0.16'"
         ) from exc
     return fp64
 
@@ -248,11 +248,53 @@ def _ff_norm(u: torch.Tensor, exact: bool = False) -> float:
     return float(_fp64_module().nrm2(_flat_real(u)))
 
 
+def _cols_real(X: torch.Tensor) -> torch.Tensor:
+    """(n, R) X as a real operand whose column j is ``_flat_real(X[:, j])``:
+    X itself if real; complex columns as interleaved (re, im) pairs, (2n, R)."""
+    if not X.is_complex():
+        return X
+    n, R = X.shape
+    return torch.view_as_real(X.contiguous()).transpose(1, 2).reshape(2 * n, R)
+
+
 def _ff_cols(X: torch.Tensor, Y: torch.Tensor | None, exact: bool) -> torch.Tensor:
     """Per-column ``_ff_dot(X[:, j], Y[:, j])`` (or ``_ff_norm(X[:, j])`` for
-    Y None) as a float64 host (R,) tensor. One transposing copy makes the
-    columns contiguous (a copy is exact); then one trnblas reduction per
-    column, each in the fixed order of its own n."""
+    Y None) as a float64 host (R,) tensor.
+
+    With trnblas >= 0.16 (trnsolver#159) float32 / complex64 blocks go through
+    ``trnblas.fp64.dot_cols`` / ``nrm2_cols``: all R columns in one kernel
+    launch and one download, column j bitwise equal to its own ``dot`` /
+    ``nrm2`` (trnblas#145), so to the per-column loop. Complex columns are
+    the (re, im) interleave ``_flat_real`` gives each column. The loop
+    (``_ff_cols_loop``) stays for float64 data, for trnblas without the
+    column ops, and for an exact block with a column the batched exact arm
+    refuses (inf / nan, or a product beyond the fp32 TwoProd range), whose
+    per-column fallbacks it carries.
+    """
+    fp64 = _fp64_module()
+    wide = _is_wide(X) or (Y is not None and _is_wide(Y))
+    if wide or not hasattr(fp64, "dot_cols"):
+        return _ff_cols_loop(X, Y, exact)
+    Xr = _cols_real(X)
+    if not exact:
+        out = fp64.nrm2_cols(Xr) if Y is None else fp64.dot_cols(Xr, _cols_real(Y))
+        return out.to(device=_HOST, dtype=torch.float64)
+    try:
+        # As in _ff_dot: an out-of-range product makes the reference's limb
+        # split warn before it raises.
+        with np.errstate(invalid="ignore", over="ignore"):
+            d = fp64.dot_cols(Xr, Xr if Y is None else _cols_real(Y), accumulate="exact")
+    except (OverflowError, ValueError):
+        return _ff_cols_loop(X, Y, exact)
+    d = d.to(device=_HOST, dtype=torch.float64)
+    return d.sqrt() if Y is None else d  # sqrt is correctly rounded, as math.sqrt
+
+
+def _ff_cols_loop(X: torch.Tensor, Y: torch.Tensor | None, exact: bool) -> torch.Tensor:
+    """``_ff_cols`` one column at a time: one transposing copy makes the
+    columns contiguous (a copy is exact), then one trnblas reduction per
+    column, each in the fixed order of its own n (3R launches and host syncs
+    per block-CG iteration)."""
     Xt = X.T.contiguous()
     Yt = None if Y is None else Y.T.contiguous()
     R = Xt.shape[0]
@@ -449,7 +491,9 @@ def cg_block(
             at no more than 1.5x ``"ff"``'s cost through n = 1e6, 3.1x at
             1e7). ``"auto"``: ``"host64"`` below 3e5 rows, ``"ff"`` from
             there (``TRNSOLVER_REDUCTION_FF_MIN_N`` moves the threshold).
-            ``"ff"`` / ``"exact"`` / ``"auto"`` need trnblas >= 0.14.
+            ``"ff"`` / ``"exact"`` / ``"auto"`` need trnblas >= 0.16, whose
+            ``fp64.dot_cols`` / ``nrm2_cols`` reduce all R columns in one
+            launch (trnsolver#159; the per-column loop remains the fallback).
             ``None`` reads ``TRNSOLVER_CG_REDUCTION``.
 
     Returns:

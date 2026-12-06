@@ -9,6 +9,8 @@ Needs trnsparse (>= the #104 multicore kernel_matmul).
   python scripts/bench_gp_precond.py conv  --n 1e5 --applies projected \
       --reductions device,pairwise,host64 --L-cache L.pt --save-dir DIR   # #128
   python scripts/bench_gp_precond.py gp    --n 1e6           # GP posterior mean (C3)
+  python scripts/bench_gp_precond.py conv  --n 1e5 --applies projected --reductions ff \
+      --ff-cols loop --maxiter 20 --warm --L-cache L.pt     # #159 A/B: per-column loop
 
 --cpu runs the same on the CPU (trnsparse pytorch backend).
 
@@ -264,6 +266,7 @@ def cmd_conv(a):
             noise=a.noise,
             apply=apply,
             reduction=M.reduction,
+            ff_cols=a.ff_cols,
             lnc=os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"),
             iterations=info["iterations"],
             col_iters_max=int(info["col_iterations"].max()),
@@ -386,6 +389,13 @@ def main():
     ap.add_argument("--L-cache", default=None, help="conv: load / save the factor L here")
     ap.add_argument("--save-dir", default=None, help="conv: save X and the mean per run")
     ap.add_argument("--warm", action="store_true", help="conv: run each solve twice, time the 2nd")
+    ap.add_argument(
+        "--ff-cols",
+        choices=["batched", "loop"],
+        default="batched",
+        help='"ff" / "exact" block reductions: trnblas dot_cols / nrm2_cols (batched, the '
+        "library path) or the per-column loop, for an A/B in one tree (#159)",
+    )
     ap.add_argument("--probes", type=int, default=32)
     ap.add_argument("--tol", type=float, default=1e-6)
     ap.add_argument("--maxiter", type=int, default=1000)
@@ -398,6 +408,10 @@ def main():
         torch.set_num_threads(a.threads)
     a.device = "cpu" if a.cpu else "neuron"
     trnsparse.set_backend("pytorch" if a.cpu else "nki")
+    if a.ff_cols == "loop":
+        from trnsolver import block
+
+        block._ff_cols = block._ff_cols_loop  # the pre-#159 per-column path
     if a.prewarm and a.cmd != "conv":
         X = synthetic_field(int(a.n), 3, noise=a.noise)[0]
         tp, sizes = prewarm(X, a.device, a.block)
