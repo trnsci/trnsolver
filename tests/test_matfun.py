@@ -435,11 +435,15 @@ def test_transforms_device(problems, method):
     assert 1 <= r.x_refinements <= matfun._REFINE_STEPS
     assert r.ns_residual <= matfun._REFINE_TOL_EPS * torch.finfo(F32).eps
     _check(r, prob, F32, case)
-    # The corrected X is orthonormal to fp32 rounding; native's NS X is not.
-    assert _orth_res(r.X, S) < 1e-6 < 1e-4 < _orth_res(nat.X, S)
+    # The corrected X is orthonormal to fp32 rounding (~4e-7); native's fp32
+    # Newton-Schulz X is not (9e-5 to 1.6e-4 here, by the host's sgemm).
+    orth, orth_nat = _orth_res(r.X, S), _orth_res(nat.X, S)
+    assert orth < 1e-6 and orth_nat > 30 * orth, (orth, orth_nat)
+    # The energy against native depends on the host's fp32 GEMM (this Mac's:
+    # 70x better; one with exact products and fp32 accumulation: level at
+    # n = 1024), so only an absolute bound here.
     E_rel = abs(r.energy - E_ref) / abs(E_ref)
-    E_nat = abs(nat.energy - E_ref) / abs(E_ref)
-    assert E_rel < 5e-7 and E_rel < E_nat / 10, (E_rel, E_nat)
+    assert E_rel < 5e-7, E_rel
     # A later SCF iteration: X=result.X skips Newton-Schulz and the host
     # correction, and is then the same computation as "native" with that X.
     r2 = density_purification(F.float(), X=r.X, transforms="device", **kw)

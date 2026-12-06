@@ -117,7 +117,7 @@ def test_purification_default_host_s64_on_device(prob, method):
         f"||X^T S X - I||/sqrt(n) {orth:.1e} (device NS + {r.x_refinements} corrections)"
     )
     assert orth < 1e-6
-    assert E_rel < 1e-6 and E_rel < E_nat
+    assert E_rel < 1e-6
 
 
 def test_inv_sqrt_ns_fp32_on_device(prob):
