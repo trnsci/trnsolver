@@ -10,6 +10,7 @@ tests/test_matfun_neuron.py.
 import math
 import os
 import sys
+import warnings
 
 import pytest
 import torch
@@ -393,23 +394,145 @@ def test_purification_errors():
 
 
 # ----------------------------------------------------------------------
-# transforms=: host fp64 S^{-1/2} and basis transforms (window 8, PR #154)
+# transforms=: where X and the basis transforms run (windows 8 and 9, PR #154)
 # ----------------------------------------------------------------------
 
 
 def test_transforms_auto_resolution():
     r = matfun._resolve_transforms
     dev32 = torch.empty(4, 4, device="meta")  # stands in for a device tensor
-    assert r("auto", dev32, True) == "host64"
+    assert r("auto", dev32, True) == "device"
     assert r("auto", dev32, False) == "native"  # no basis to transform
     assert r("auto", torch.empty(4, 4, device="meta", dtype=F64), True) == "native"
     assert r("auto", torch.empty(4, 4, device="meta", dtype=torch.bfloat16), True) == "native"
     assert r("auto", torch.empty(4, 4), True) == "native"  # fp32 on the CPU
     assert r("auto", torch.empty(4, 4, dtype=F64), True) == "native"
-    for m in ("native", "host64"):
+    for m in ("device", "native", "host64"):
         assert r(m, dev32, True) == m and r(m, torch.empty(4, 4), False) == m
     with pytest.raises(ValueError, match="transforms"):
         density_purification(torch.eye(4), n_occ=2, transforms="fp64")
+
+
+def _orth_res(X, S):
+    X = X.double().cpu()
+    return float((X.T @ S @ X - torch.eye(X.shape[1], dtype=F64)).norm() / math.sqrt(X.shape[1]))
+
+
+@pytest.mark.parametrize("method", ["canonical", "sp2"])
+def test_transforms_device(problems, method):
+    # The default for fp32 on a device, run on the CPU: Newton-Schulz in fp32,
+    # X^T S X - I corrected in host fp64, transforms and loop in fp32.
+    n, case = 1024, "gapped"
+    prob = problems(n, case)
+    F, S, n_occ, _, P_ref, E_ref = prob
+    iters = bp.ITERS[(method, case)]
+    kw = dict(n_occ=n_occ, method=method, iters=iters, ns_cond=1e5)
+    nat = density_purification(F.float(), S.float(), transforms="native", **kw)
+    r = density_purification(F.float(), S, transforms="device", **kw)
+    assert r.P.dtype == F32 and r.P_orth.dtype == F32 and r.P.shape == (n, n)
+    assert r.X.dtype == F32 and r.X.device == F.device  # F's dtype and device
+    assert r.ns_iters == ns_iteration_count(1e5, 50 * torch.finfo(F32).eps)
+    assert 1 <= r.x_refinements <= matfun._REFINE_STEPS
+    assert r.ns_residual <= matfun._REFINE_TOL_EPS * torch.finfo(F32).eps
+    _check(r, prob, F32, case)
+    # The corrected X is orthonormal to fp32 rounding; native's NS X is not.
+    assert _orth_res(r.X, S) < 1e-6 < 1e-4 < _orth_res(nat.X, S)
+    E_rel = abs(r.energy - E_ref) / abs(E_ref)
+    E_nat = abs(nat.energy - E_ref) / abs(E_ref)
+    assert E_rel < 5e-7 and E_rel < E_nat / 10, (E_rel, E_nat)
+    # A later SCF iteration: X=result.X skips Newton-Schulz and the host
+    # correction, and is then the same computation as "native" with that X.
+    r2 = density_purification(F.float(), X=r.X, transforms="device", **kw)
+    assert r2.ns_iters == 0 and r2.ns_residual is None and r2.x_refinements == 0
+    assert torch.equal(r2.P, r.P) and r2.energy == r.energy
+    r3 = density_purification(F.float(), X=r.X, transforms="native", **kw)
+    assert torch.equal(r3.P, r.P) and r3.energy == r.energy
+    # fp32 S: corrected against S as given (upcast exactly), still close
+    r32 = density_purification(F.float(), S.float(), transforms="device", **kw)
+    assert abs(r32.energy - E_ref) / abs(E_ref) < 5e-7
+
+
+def test_transforms_device_rectangular_X_precision_and_errors():
+    F, S, n_occ, eps = bp.synthetic_scf(64, 0.5, cond_s=1e4)
+    T = torch.cat([torch.eye(64, dtype=F64), torch.eye(64, dtype=F64)[:, :4]], 1)
+    S2, F2 = T.T @ S @ T, T.T @ F @ T
+    X = trnsolver.orthogonalizer(S2, method="canonical", lindep=1e-10).X  # host fp64
+    r = density_purification(F2.float(), X=X, n_occ=n_occ, iters=40, transforms="device")
+    assert r.P_orth.shape == (64, 64) and r.P.shape == (68, 68) and r.P.dtype == F32
+    assert r.X.dtype == F32 and r.x_refinements == 0
+    # fp32 transforms with kappa(S) = 1e4 (host64 above: 1e-6)
+    assert abs(r.energy - float(eps[:n_occ].sum())) / abs(float(eps[:n_occ].sum())) < 1e-5
+    # precision= routes NS, the transforms and the check as in "native"; the
+    # host correction is float64 torch.matmul and is not routed.
+    log = []
+    k = ns_iteration_count(1e5, 50 * torch.finfo(F64).eps)
+    spec = [_tagged("it", log)] * 5 + [_tagged("x", log)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # converged on the "device": no fallback
+        r = density_purification(
+            F, S, n_occ=n_occ, iters=5, ns_iters=k, ns_cond=1e5, precision=spec, transforms="device"
+        )
+    assert r.x_refinements >= 0
+    # NS without its residual: 1 + 3 (k - 1); transforms 2; canonical 2 per
+    # iteration; final idempotency 1; back-transform 2.
+    assert log.count("it") == 10
+    assert log.count("x") == 1 + 3 * (k - 1) + 2 + 1 + 2
+    with pytest.raises(ValueError, match="n_occ"):
+        density_purification(F2.float(), X=X, n_occ=65, transforms="device")
+    with pytest.raises(ValueError, match="S must match"):
+        density_purification(F.float(), torch.eye(3, dtype=F64), n_occ=2, transforms="device")
+    # No S and no X: nothing to transform, the loop runs on F as given.
+    o = density_purification(F.float() / 2, n_occ=n_occ, iters=40, transforms="device")
+    assert o.X is None and torch.equal(o.P, o.P_orth) and o.x_refinements == 0
+
+
+def test_orth_refine64_quadratic_and_fallback():
+    S, w = _spd(128, 1e4)
+    X_ref = trnsolver.inv_sqrt_spd(S)
+    g = torch.Generator().manual_seed(1)
+    E = torch.randn(128, 128, generator=g, dtype=F64)
+    X0 = X_ref @ (torch.eye(128, dtype=F64) + 1e-3 * (E + E.T) / 2 / math.sqrt(128))
+    res0 = _orth_res(X0, S)
+    X, res, steps = matfun._orth_refine64(X0, S, 0.0)  # tol 0: run every step
+    assert steps == matfun._REFINE_STEPS and res < 1e-13 and res == pytest.approx(_orth_res(X, S))
+    X1, res1, steps1 = matfun._orth_refine64(X0, S, res0 / 100)  # stops after one step
+    assert steps1 == 1 and 1e-14 < res1 < res0 / 100
+    # X^T S X - I after X (I - R / 2) is -3/4 R^2 + 1/4 R^3: second order.
+    R = X0.T @ S @ X0 - torch.eye(128, dtype=F64)
+    pred = float((-0.75 * R @ R + 0.25 * R @ R @ R).norm() / math.sqrt(128))
+    assert res1 == pytest.approx(pred, rel=1e-3)
+    # Too far off (or non-finite): no correction, the caller falls back.
+    for bad in (X0 * 1.5, torch.full_like(X0, float("nan"))):
+        assert matfun._orth_refine64(bad, S, 1e-7)[2] == -1
+
+
+def test_transforms_device_fallback_to_host_ns(problems):
+    F, S, n_occ, _, P_ref, E_ref = problems(64, "gapped")
+    # One minimax step for ns_cond 1e5 leaves ||X^T S X - I|| / sqrt(n) ~ 1.3:
+    # too far to correct, so X comes from host fp64 Newton-Schulz, with a warning.
+    with pytest.warns(RuntimeWarning, match="host float64 Newton"):
+        r = density_purification(
+            F.float(), S, n_occ=n_occ, iters=40, ns_iters=1, ns_cond=1e5, transforms="device"
+        )
+    assert r.x_refinements == -1 and r.X.dtype == F32
+    assert r.ns_iters == ns_iteration_count(1e5, 50 * torch.finfo(F64).eps)
+    assert r.ns_residual < 1e-12
+    assert abs(r.energy - E_ref) / abs(E_ref) < 1e-6
+
+
+def test_trace_product_float64_accumulation(problems):
+    # tr(P' F') at |E| = 601.6 in fp32 is rounded to multiples of its spacing,
+    # 6e-5 (7e-5 here); the fp32 row sums added in float64 are not.
+    F, S, n_occ, *_ = problems(1024, "gapped")
+    X = matfun._ns64_host(S, None, 1e5, "minimax")[0]
+    Fo = X.T @ F @ X
+    Fo = 0.5 * (Fo + Fo.T)
+    _, V = torch.linalg.eigh(Fo)
+    P32, Fo32 = (V[:, :n_occ] @ V[:, :n_occ].T).float(), Fo.float()
+    exact = float((P32.double() * Fo32.double()).sum())
+    spacing = torch.finfo(F32).eps * abs(exact)
+    assert abs(matfun._trace_product(P32, Fo32) - exact) < 0.1 * spacing
+    assert matfun._trace_product(P32.double(), Fo32.double()) == exact
 
 
 def test_transforms_default_on_host_unchanged(problems):

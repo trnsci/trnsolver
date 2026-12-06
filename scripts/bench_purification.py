@@ -26,13 +26,19 @@ Arms:
                   ``trnblas.gemm_fp64`` products on --device
     ozaki         float64 iterate on the host, every product
                   ``trnblas.gemm_fp64`` on --device (scheme --scheme)
-    fp32orth      X = S^{-1/2} and F' = X^T F X once in host fp64, then the fp32
-                  purification of F' on --device (the timed part); the fp32
-                  error of the native arm is mostly S^{-1/2} and the transforms
-    host64        density_purification(transforms="host64"), the default for
-                  fp32 on a device (the fp32orth arm inside the library):
-                  fp32 F on --device, fp64 S on the host. The first call computes X (host fp64 Newton-Schulz);
-                  the timed calls pass X=result.X, as an SCF iteration would,
+    fp32orth      X = S^{-1/2} and F' = X^T F X once in host fp64 from fp64 F,
+                  then the fp32 purification of F' on --device (the timed
+                  part, the loop alone); the energy is tr(P F) against fp64 F
+    device        density_purification(transforms="device"), the default for
+                  fp32 on a device: fp32 F on --device, fp64 S on the host.
+                  The first call computes X (Newton-Schulz on --device, its
+                  orthonormality corrected in host fp64); the timed calls pass
+                  X=result.X (on --device), as an SCF iteration would, so t is
+                  end to end: two transforms, the loop, the check and the
+                  back-transform on --device, nothing on the host
+    host64        density_purification(transforms="host64") (opt-in): fp32 F
+                  on --device, fp64 S on the host. The first call computes X
+                  (host fp64 Newton-Schulz); the timed calls pass X=result.X,
                   so t includes the four host fp64 transforms per call
 
 With --device neuron the native arm keeps F, S and every iterate on the
@@ -41,8 +47,8 @@ and back (the transfer is in the time). --compile wraps the purification loop
 in torch.compile (backend "neuron" on the device).
 
 CPU:    python scripts/bench_purification.py --n 256 512 1024
-Device: python scripts/bench_purification.py --device neuron --n 512 1024 2048 3508 \\
-            --arms native host64 ozaki staged --out purify_trn2.json
+Device: python scripts/bench_purification.py --device neuron --n 1024 2048 3508 \\
+            --methods sp2 --dtype float32 --arms device fp32orth --out purify_trn2.json
 """
 
 from __future__ import annotations
@@ -182,12 +188,10 @@ def run_one(args, n, case, method, arm, prob, ref):
         )
         Fo = (X_host.T @ F64 @ X_host).to(args.device, dt)
         args_in, kw = (Fo,), dict(n_occ=n_occ, method=method, iters=iters)
-    elif arm == "host64":
+    elif arm in ("device", "host64"):
         dt, prec = torch.float32, None
         args_in = (F64.to(args.device, dt), S64)
-        kw = dict(
-            n_occ=n_occ, method=method, iters=iters, ns_cond=args.ns_cond, transforms="host64"
-        )
+        kw = dict(n_occ=n_occ, method=method, iters=iters, ns_cond=args.ns_cond, transforms=arm)
     else:
         dt = getattr(torch, args.dtype) if arm == "native" else torch.float64
         dev = args.device if arm == "native" else "cpu"
@@ -202,9 +206,10 @@ def run_one(args, n, case, method, arm, prob, ref):
     _sync(args.device)
     t_first = time.perf_counter() - t0
     ns_first = None
-    if arm == "host64":
-        # Later SCF iterations of the same geometry reuse the host fp64 X.
-        ns_first = (r.ns_iters, r.ns_residual)
+    if arm in ("device", "host64"):
+        # Later SCF iterations of the same geometry reuse X as returned (on
+        # --device in fp32 for "device", host fp64 for "host64").
+        ns_first = (r.ns_iters, r.ns_residual, r.x_refinements)
         args_in, kw = (args_in[0],), dict(kw, X=r.X)
     t_loop = t_compile = compile_error = None
     if args.compile:
@@ -247,8 +252,16 @@ def run_one(args, n, case, method, arm, prob, ref):
     else:
         P = r.P.double().cpu()
     if ns_first is not None:
-        r.ns_iters, r.ns_residual = ns_first
+        r.ns_iters, r.ns_residual, r.x_refinements = ns_first
     gemms_per = 2 if method == "canonical" else 1
+    # GEMMs per timed call: loop + final check, plus the four transforms where
+    # they run with the loop, plus Newton-Schulz (first step 1, then 3, +
+    # residual) where it runs every call.
+    gemms = gemms_per * iters + 1
+    if arm not in ("fp32orth", "host64"):
+        gemms += 4
+    if arm not in ("fp32orth", "host64", "device") and r.ns_iters:
+        gemms += 3 * r.ns_iters - 1
     thr = 1e-10 if dt == torch.float64 else 1e-3
     return {
         "n": n,
@@ -262,8 +275,8 @@ def run_one(args, n, case, method, arm, prob, ref):
         "iters_to_conv": first_below(r.history, thr),
         "conv_thr": thr,
         "ns_iters": r.ns_iters,
-        # purification + NS (first step 1, then 3, + residual) + 4 transforms + final check
-        "gemms": gemms_per * iters + (3 * r.ns_iters - 1 if r.ns_iters else 0) + 4 + 1,
+        "x_refinements": r.x_refinements,
+        "gemms": gemms,
         "E_err": abs(r.energy - E_ref),
         "E_rel": abs(r.energy - E_ref) / abs(E_ref),
         "P_rel": float((P - P_ref).norm() / P_ref.norm()),
@@ -286,7 +299,7 @@ def _fmt(v, spec: str) -> str:
 def table(rows) -> str:
     h = (
         "| n | case | method | arm | dtype | iters (conv) | NS | GEMMs | E err | P rel | "
-        "idem | trace | NS res | t (s) | compiled loop (s) | host eigh (s) |"
+        "idem | trace | NS res | t (s) | first call (s) | compiled loop (s) | host eigh (s) |"
     )
     out = [h, "|" + "---|" * (h.count("|") - 1)]
     for r in rows:
@@ -294,7 +307,7 @@ def table(rows) -> str:
             f"| {r['n']} | {r['case']} | {r['method']} | {r['arm']} | {r['dtype']} | "
             f"{r['iters']} ({r['iters_to_conv']}) | {r['ns_iters']} | {r['gemms']} | "
             f"{r['E_err']:.1e} | {r['P_rel']:.1e} | {r['idem']:.1e} | {r['trace_err']:.1e} | "
-            f"{_fmt(r['ns_res'], '.1e')} | {r['t_s']:.3f} | "
+            f"{_fmt(r['ns_res'], '.1e')} | {r['t_s']:.3f} | {r['t_first_call_s']:.3f} | "
             f"{_fmt(r['t_loop_compiled_s'], '.3f')} | {r['t_eigh_host_s']:.3f} |"
         )
     return "\n".join(out)
@@ -309,7 +322,7 @@ def main(argv=None) -> int:
         "--arms",
         nargs="+",
         default=["native"],
-        choices=["native", "fp32orth", "host64", "fp32prod", "staged", "ozaki"],
+        choices=["native", "fp32orth", "device", "host64", "fp32prod", "staged", "ozaki"],
     )
     ap.add_argument("--dtype", default="float64", choices=["float32", "float64"])
     ap.add_argument("--device", default="cpu")

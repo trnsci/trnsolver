@@ -47,31 +47,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   purification: at n = 1024, gap 0.5, `tr(PF)` is off by 7e-3 (1e-5
   relative) all-fp32, and by 1e-5 to 2e-4 with X and `XᵀFX` in host fp64 and
   only the purification in fp32 (bench arm `fp32orth`).
-- **`transforms=` for `density_purification`; float32 on a device defaults
-  to host fp64 transforms (#149, window 8).** `"host64"` computes
-  `X = S⁻¹ᐟ²` (or takes the given X), `F' = XᵀFX` and `P = X P' Xᵀ` in
-  float64 on the host and runs only the purification loop in F's dtype on
-  F's device; the energy is `tr(P'F')` in float64, and `result.X` is the
-  float64 host X to pass back as `X=` on later SCF iterations. `"native"`
-  keeps everything in F's dtype on F's device. `"auto"` (the default) takes
-  `"host64"` for float32 F on a device with S or X given, else `"native"`, so
-  CPU and float64 results are unchanged. On Trn2 at n = 2048 / 3508 (sp2,
-  gapped) `"native"` lost about 3 digits of energy: E rel 2.4e-6 / 1.6e-6
-  against 5.8e-9 / 5.1e-9 with host fp64 transforms, and the device loop was
-  0.110 / 0.309 s against 0.093 / 0.225 s. Those times are the loop alone;
-  the four host fp64 n³ transforms per call come on top.
+- **`transforms=` for `density_purification`. Float32 on a device defaults
+  to `"device"`: the transforms on the device, with only X's orthonormality
+  corrected on the host, once per geometry (#149, windows 8 and 9).**
+  - `"device"` (the default for float32 F on a device with S or X):
+    - `F' = XᵀFX` and `P = X P' Xᵀ` run in F's dtype on F's device.
+    - When X is computed here, the fixed Newton–Schulz runs on the device.
+      Then `XᵀSX − I` is corrected in host float64 against S as given,
+      `X ← X (I − R/2)`, about five host n³ products.
+    - `result.X` is that X on F's device. Passing `X=result.X` on later SCF
+      iterations leaves nothing on the host.
+    - If the device X is too far off to correct, X comes from host float64
+      Newton–Schulz, with a warning. The new `result.x_refinements` counts
+      the corrections (−1 for that fallback).
+  - `"host64"` (opt-in): X, the transforms and the energy in float64 on the
+    host. Only the loop runs in F's dtype on F's device, and `result.X` is
+    the host float64 X.
+  - `"native"`: everything in F's dtype on F's device, X included.
+  - `"auto"` resolves to `"native"` on the CPU and for float64, so those
+    results are unchanged.
+  - **Why `"device"` and not `"host64"`.** In window 9 on Trn2 (sp2, n = 2048
+    / 3508), `"host64"`, the previous default, was only 2.8× faster than host
+    `eigh` end to end, against 29–54× for its loop alone. Its four host
+    products took 3.9 of the 4.2 s per call at 3508, and its first call
+    (host Newton–Schulz, 7.3 / 34 s) was slower than `eigh` (2.6 / 12 s).
+  - **Accuracy.** Window 8's `"native"` energy error, 2.9e-3 to 3.2e-3 Ha,
+    is almost all its fp32 Newton–Schulz X. On the CPU, that X with float64
+    transforms is as far off, and `"device"` corrects exactly that. CPU fp32
+    at n = 1024–3508 (sp2, κ(S) = 1e4): `"device"` 1.6e-5 to 5.5e-4 Ha,
+    `"host64"` 1.2e-5 to 2.7e-4, `"native"` 6.8e-3 to 1.4e-1. The density
+    error is within 1.2–4.2× of `"host64"`'s. `docs/api/eigen.md` has the
+    table, and window 10 measures the device.
+  - Not taken: the transforms through `trnblas.gemm_fp64` on the device.
+    Window 9 (trnsci/trnsci#196) found its per-call overhead, per-block
+    compile and NEFF load dominant, and it would buy only `"host64"`'s
+    accuracy, which a staged SCF's final fp64-class iterations supply.
+  - The energy `tr(P'F')` is accumulated in float64 in every mode: row sums
+    in F's dtype, then n values to the host. It is no longer rounded to
+    fp32's spacing at |E| (6e-5 at |E| = 600).
+  - `native` now moves a given X to F's device as well as F's dtype.
+- **The SCF pattern: X once per geometry, `X=result.X` after that**
+  (docstring and `docs/api/eigen.md`).
 - **Compiling the purification loop pays only at n ≤ 1024 on Trn2.**
   Compiled sp2 took 0.0165 s at n = 512 and 0.041 s at 1024 (0.062–0.068 s
   eager). At 2048 it was 0.121 s against 0.091 s eager, at 3508 at parity,
   and the cold compile ran past 19 minutes at both. `density_purification`
   stays eager; the docstring and `docs/api/eigen.md` say when to compile.
 - **`scripts/bench_purification.py` and `tests/test_matfun_neuron.py`:** the
-  CPU timing harness and the device bench / hardware gate (n = 512, 1024,
-  2048, 3508 against host `eigh`; native fp32 on the device, host fp64 with
-  `gemm_fp64` products on the device, and the staged arm). The `native` arm
-  now passes `transforms="native"`, and a `host64` arm times the library
-  default end to end per SCF iteration (fp32 F on the device, fp64 S on the
-  host, X reused, host transforms included).
+  CPU timing harness and the device bench / hardware gate. They run n = 512,
+  1024, 2048 and 3508 against host `eigh`, with these arms:
+  - native fp32 on the device (it passes `transforms="native"`);
+  - host fp64 with `gemm_fp64` products on the device, and the staged arm;
+  - `device`: the default, end to end per SCF iteration. fp32 F is on the
+    device and fp64 S on the host; the first call builds X and the timed
+    calls pass `X=result.X`;
+  - `host64`: the same, with host transforms;
+  - `fp32orth`: the loop alone, from fp64 F′.
+
+  Rows record the first call and `x_refinements`.
 
 ## [0.25.0] — 2026-12-01
 

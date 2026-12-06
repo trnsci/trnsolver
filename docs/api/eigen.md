@@ -92,26 +92,80 @@ not fit that shape, so `eigh` falls back to the host.
   2002), one product per iteration.
 - Spectral bounds of `F'` are Gershgorin discs unless `bounds=` is given.
 - `transforms=` sets where `X`, `F' = XᵀFX` and `P = X P' Xᵀ` are computed.
-  `"native"`: in F's dtype on F's device. `"host64"`: in float64 on the host,
-  from S / X / F as given; only the purification loop runs in F's dtype on
-  F's device, and the energy is `tr(P'F')` in float64. `result.X` is then the
-  float64 host X; pass it back as `X=` on later SCF iterations of the same
-  geometry to skip Newton–Schulz. `"auto"` (default) takes `"host64"` for
-  float32 F on a device with S or X given, else `"native"`, so CPU and float64
-  runs are unchanged. Trn2, window 8 (one logical core, SDK 2.33.1, synthetic
-  spectra with κ(S) = 1e4, fp64 S and F into the host transforms):
+  - `"device"`: the transforms in F's dtype on F's device, like `"native"`.
+    Only the orthonormality of `X` goes to the host. When `X` is computed
+    here, the fixed Newton–Schulz runs on F's device, and `XᵀSX − I` is then
+    corrected in host float64 against S as given: `X ← X (I − R/2)` with
+    `R = XᵀSX − I`, which leaves `−¾R² + ¼R³`. That is about five host n³
+    products, once per geometry; pass S in float64 to keep its precision.
+    `result.X` is that `X` in F's dtype on F's device, and with `X=result.X`
+    nothing runs on the host. If the device iteration is too far off to
+    correct (`‖XᵀSX − I‖_F/√n ≥ 0.1`), `X` comes from host float64
+    Newton–Schulz, with a warning, and `result.x_refinements` is −1.
+  - `"native"`: everything in F's dtype on F's device, including the
+    Newton–Schulz `X`.
+  - `"host64"` (opt-in): `X`, the transforms and the energy in float64 on the
+    host, from S / X / F as given. Only the loop and its idempotency check
+    run in F's dtype on F's device, and `result.X` is the float64 host `X`.
+    It costs four host float64 n³ products per call.
+  - `"auto"` (default): `"device"` for float32 F on a device with S or X
+    given, else `"native"`, so CPU and float64 runs are unchanged.
 
-  | n | method | `"native"`: loop (s), E rel | host fp64 transforms: loop (s), E rel | host fp64 `eigh` (s) |
+  The energy `tr(P'F')` is accumulated in float64 in every mode (row sums in
+  F's dtype, n values to the host), so it is not rounded to fp32's spacing at
+  |E| (6e-5 at |E| = 600).
+
+  Why `"device"` is the default. On Trn2 in window 9 (sp2, one logical core,
+  host `eigh` on 2 vCPUs, synthetic spectra with κ(S) = 1e4), the fp32 loop
+  alone was 29–54× faster than host fp64 `eigh` at n = 2048 / 3508. With
+  `"host64"`, the previous default, it was only 2.8× end to end, because its
+  host products took 3.9 of the 4.2 s per call at 3508. Its first call, which
+  also runs host Newton–Schulz, took 7.3 / 34 s against `eigh`'s 2.6 / 12 s.
+
+  | n | loop alone (s) | `"host64"` end to end (s) | `"host64"` first call (s) | host fp64 `eigh` (s) |
   |---|---|---|---|---|
-  | 2048 | sp2 | 0.110, 2.4e-6 | 0.093, 5.8e-9 | 2.64 |
-  | 3508 | sp2 | 0.309, 1.6e-6 | 0.225, 5.1e-9 | 11.85 |
+  | 1024 | 0.061 | 0.165 | 0.96 | 0.355 |
+  | 2048 | 0.090 | 0.942 | 7.30 | 2.634 |
+  | 3508 | 0.221 | 4.226 | 34.45 | 12.006 |
 
-  `"native"` loses about 3 digits of energy at these sizes (2.9e-3 to 3.2e-3
-  Ha against 7e-6 to 1e-5 Ha). The times are the loop alone, on a 2-vCPU host
-  for `eigh`. The host transforms add four float64 n³ products per call, plus
-  Newton–Schulz when `X` is not passed. With F already rounded to float32 the
-  energy error is larger than with float64 F (CPU, n = 512, gapped sp2: E rel
-  1.5e-7 from float64 S, 3e-7 from float32 S, against 4e-6 for `"native"`).
+  `"native"` lost about 3 digits of energy there (2.9e-3 to 3.2e-3 Ha). On
+  the CPU nearly all of that comes from its fp32 Newton–Schulz `X`: the same
+  `X` with float64 transforms is as far off. `"device"` corrects exactly that
+  part. Per call it adds four fp32 products to the loop, so it should cost
+  about the loop's time. CPU fp32 estimates, sp2, E err in Ha against host
+  fp64 `eigh`, fp32 F and float64 S, `scripts/bench_purification.py --dtype float32`:
+
+  | n | case | `"native"` | `"device"` | `"host64"` | `fp32orth` arm (fp64 F, loop only) |
+  |---|---|---|---|---|---|
+  | 1024 | gapped | 6.8e-3 | 5.9e-5 | 3.0e-5 | 1.2e-5 |
+  | 1024 | small | 6.8e-3 | 9.4e-5 | 1.5e-5 | 1.0e-5 |
+  | 2048 | gapped | 2.9e-2 | 3.2e-4 | 1.2e-4 | 3.2e-5 |
+  | 2048 | small | 2.8e-2 | 5.5e-4 | 1.2e-5 | 3.9e-5 |
+  | 3508 | gapped | 1.4e-1 | 2.8e-4 | 2.7e-4 | 1.8e-4 |
+  | 3508 | small | 1.4e-1 | 1.6e-5 | 2.2e-4 | 1.9e-4 |
+
+  The density error of `"device"` is within 1.2–4.2× of `"host64"`'s (P rel
+  1.0e-4 to 8.2e-4 against 2.4e-5 to 6.7e-4). This Mac's fp32 GEMM is
+  pessimistic. It is about 10× less accurate than exact products accumulated
+  in fp32 per 128-row block, and `"native"` on Trn2 was 10–45× more accurate
+  than on this CPU. With that blocked product as the GEMM, `"device"` and
+  `"host64"` agree within 1–3× at n = 1024 / 2048 (2.6e-5 to 7.5e-5 against
+  1.4e-5 to 8.1e-5 Ha). The window-10 bench measures the device itself.
+- In an SCF, X depends only on the geometry. Pass S on the first iteration
+  and `X=result.X` on every later one, or build X once with
+  `trnsolver.orthogonalizer(S).X`:
+
+  ```python
+  r = trnsolver.density_purification(F, S64, n_occ=n_occ, method="sp2")
+  X = r.X  # on F's device, in F's dtype ("device"); float64 on the host ("host64")
+  while not converged:
+      F = fock(r.P)
+      r = trnsolver.density_purification(F, X=X, n_occ=n_occ, method="sp2")
+  ```
+
+  The transforms stay in the call, since F changes every iteration. A host
+  float64 `X` passed to `"device"` is cast and copied to the device on every
+  call; `result.X` from a `"device"` call is already there.
 - Compiling: the loop (`matfun._purify_fixed`) traces to one graph under
   `torch.compile(fullgraph=True)`, but on Trn2 that pays only at n ≤ 1024
   (sp2, gapped: 0.0165 s compiled at 512; 0.041 s compiled against 0.062–0.068
@@ -123,7 +177,9 @@ not fit that shape, so `eigh` falls back to the host.
   `PSP = P`, `tr(PS) = n_occ`; the closed-shell density is `2P`), `P_orth`,
   `X`, `energy = tr(PF)`, `idempotency_error = ‖P'² − P'‖_F`,
   `trace_error = |tr P' − n_occ|`, `history` (`tr(P' − P'²)` at the start of
-  each iteration, free of extra products), `iters`, `ns_iters`, `ns_residual`.
+  each iteration, free of extra products), `iters`, `ns_iters`, `ns_residual`
+  (with `"device"`: `‖XᵀSX − I‖_F/√m` of the corrected float64 `X`, before
+  rounding to F's dtype), `x_refinements`.
 - `iters` defaults to 80. Iterations to `tr(P' − P'²) < 1e-10` in fp64 on the
   synthetic spectra of `scripts/bench_purification.py` (core levels to −20,
   valence band, virtuals to +8; n = 64 / 512 / 1024 / 2048):

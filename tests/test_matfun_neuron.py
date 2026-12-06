@@ -51,7 +51,7 @@ def _errs(r, P_ref, E_ref):
     return E_rel, P_rel
 
 
-@pytest.mark.parametrize("transforms", ["auto", "native"])
+@pytest.mark.parametrize("transforms", ["auto", "native", "host64"])
 @pytest.mark.parametrize("case", ["gapped", "small"])
 @pytest.mark.parametrize("method", ["canonical", "sp2"])
 def test_purification_fp32_on_device(prob, method, case, transforms):
@@ -67,18 +67,23 @@ def test_purification_fp32_on_device(prob, method, case, transforms):
     )
     assert r.P.device.type == DEV and r.P.dtype == torch.float32
     assert r.P_orth.device.type == DEV and r.P_orth.dtype == torch.float32
-    if transforms == "auto":
-        # fp32 on the device takes host fp64 transforms (window 8, PR #154)
+    if transforms == "host64":
         assert r.X.device.type == "cpu" and r.X.dtype == torch.float64
     else:
+        # "auto" is "device" here (window 9, PR #154): X on the device, its
+        # orthonormality corrected in host fp64 once
         assert r.X.device.type == DEV and r.X.dtype == torch.float32
+    if transforms == "auto":
+        assert r.x_refinements >= 1 and r.ns_residual < 5e-7
     E_rel, P_rel = _errs(r, P_ref, E_ref)
     print(
         f"\n{method} {case} {transforms} n={N}: E rel {E_rel:.2e}, P rel {P_rel:.2e}, "
-        f"idem {r.idempotency_error:.2e}, trace {r.trace_error:.2e}, NS res {r.ns_residual:.2e}"
+        f"idem {r.idempotency_error:.2e}, trace {r.trace_error:.2e}, NS res {r.ns_residual:.2e}, "
+        f"refinements {r.x_refinements}"
     )
-    # CPU at n = 512, gapped sp2: E rel 4e-6 native, 3e-7 host64 from fp32 S.
-    assert E_rel < (2e-6 if transforms == "auto" else 2e-5)
+    # CPU at n = 512 from fp32 S: E rel 3.3e-6 to 3.8e-6 native, 1.0e-7 to
+    # 1.5e-7 device ("auto"), 3.0e-7 to 3.4e-7 host64.
+    assert E_rel < (2e-5 if transforms == "native" else 2e-6)
     assert r.idempotency_error < 1e-3
     assert r.trace_error < 1e-3
     if case == "gapped":
@@ -87,21 +92,32 @@ def test_purification_fp32_on_device(prob, method, case, transforms):
 
 @pytest.mark.parametrize("method", ["canonical", "sp2"])
 def test_purification_default_host_s64_on_device(prob, method):
-    # The SCF shape of the default: fp64 S on the host (X once per geometry),
-    # fp32 F on the device every iteration, X reused.
+    # The SCF shape of the default: fp64 S on the host, X once per geometry
+    # (Newton-Schulz on the device, corrected on the host), fp32 F on the
+    # device every iteration with X=result.X, which leaves nothing on the host.
     F, S, n_occ, P_ref, E_ref = prob["gapped"]
     kw = dict(n_occ=n_occ, method=method, iters=bp.ITERS[(method, "gapped")], ns_cond=1e5)
     r = trnsolver.density_purification(F.float().to(DEV), S, **kw)
-    assert r.X.dtype == torch.float64 and r.X.device.type == "cpu" and r.ns_residual < 1e-12
+    assert r.X.dtype == torch.float32 and r.X.device.type == DEV
+    assert r.x_refinements >= 1 and r.ns_residual < 5e-7
+    Xh = r.X.double().cpu()
+    orth = float((Xh.T @ S @ Xh - torch.eye(N, dtype=torch.float64)).norm() / N**0.5)
     r2 = trnsolver.density_purification(F.float().to(DEV), X=r.X, **kw)
-    assert r2.ns_iters == 0 and r2.P.device.type == DEV
+    assert r2.ns_iters == 0 and r2.x_refinements == 0 and r2.P.device.type == DEV
     nat = trnsolver.density_purification(
         F.float().to(DEV), S.float().to(DEV), transforms="native", **kw
     )
-    E_rel, _ = _errs(r2, P_ref, E_ref)
+    h64 = trnsolver.density_purification(F.float().to(DEV), S, transforms="host64", **kw)
+    E_rel, P_rel = _errs(r2, P_ref, E_ref)
     E_nat, _ = _errs(nat, P_ref, E_ref)
-    print(f"\n{method} default (S64 host) E rel {E_rel:.2e}; native {E_nat:.2e}")
-    assert E_rel < 1e-6
+    E_h64, P_h64 = _errs(h64, P_ref, E_ref)
+    print(
+        f"\n{method} default (S64 host, X reused) E rel {E_rel:.2e}, P rel {P_rel:.2e}; "
+        f"host64 {E_h64:.2e}, {P_h64:.2e}; native {E_nat:.2e}; "
+        f"||X^T S X - I||/sqrt(n) {orth:.1e} (device NS + {r.x_refinements} corrections)"
+    )
+    assert orth < 1e-6
+    assert E_rel < 1e-6 and E_rel < E_nat
 
 
 def test_inv_sqrt_ns_fp32_on_device(prob):
