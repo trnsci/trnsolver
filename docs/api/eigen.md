@@ -74,6 +74,148 @@ In float64 nothing has to be dropped at this size. In FP32 the dropped direction
 
 C20H42/aug-cc-pVDZ (n = 838, smallest eigenvalue 4.1e-7) is milder. At lindep 1e-7 two functions are dropped, and every variant converges in FP32 (26–35 iterations). In float64 the two dropped functions raise the energy by 2.8e-5 Eh against the full basis (canonical −781.9162346 against −781.9162624 Eh for S⁻¹ᐟ², the Cholesky of S, and `cholesky`). The threshold trades that basis-set truncation against FP32 conditioning. Lower it, or use float64, when the truncation matters more.
 
+## `density_purification(F, S=None, *, n_occ, X=None, method="canonical", iters=None, precision=None, bounds=None, ns_iters=None, ns_cond=1e6, ns_polynomial="minimax", transforms="auto")`
+
+The SCF density matrix without eigenvectors (#149): matrix products only, a
+fixed iteration count, fixed shapes, and no host synchronisation inside the
+loop (each step's branch is a `torch.where` on a 0-d tensor). A fixed count
+compiles into one static schedule; the on-device tridiagonalisation (#42) does
+not fit that shape, so `eigh` falls back to the host.
+
+- The orthonormal-basis Fock matrix is `F' = XᵀFX`. With `S` and no `X`,
+  `X = S⁻¹ᐟ²` by `inv_sqrt_spd_ns` with a fixed minimax schedule
+  (`ns_iteration_count(ns_cond, 50 eps)` iterations). Any `X` with
+  `XᵀSX = I` works, including the rectangular `orthogonalizer(S).X`.
+- `method="canonical"`: Palser–Manolopoulos canonical purification (Phys. Rev.
+  B 58, 12704, 1998), two products per iteration, trace-conserving.
+  `method="sp2"`: Niklasson's trace-correcting SP2 (Phys. Rev. B 66, 155115,
+  2002), one product per iteration.
+- Spectral bounds of `F'` are Gershgorin discs unless `bounds=` is given.
+- `transforms=` sets where `X`, `F' = XᵀFX` and `P = X P' Xᵀ` are computed.
+  - `"device"`: the transforms in F's dtype on F's device, like `"native"`.
+    Only the orthonormality of `X` goes to the host. When `X` is computed
+    here, the fixed Newton–Schulz runs on F's device, and `XᵀSX − I` is then
+    corrected in host float64 against S as given: `X ← X (I − R/2)` with
+    `R = XᵀSX − I`, which leaves `−¾R² + ¼R³`. That is about five host n³
+    products, once per geometry; pass S in float64 to keep its precision.
+    `result.X` is that `X` in F's dtype on F's device, and with `X=result.X`
+    nothing runs on the host. If the device iteration is too far off to
+    correct (`‖XᵀSX − I‖_F/√n ≥ 0.1`), `X` comes from host float64
+    Newton–Schulz, with a warning, and `result.x_refinements` is −1.
+  - `"native"`: everything in F's dtype on F's device, including the
+    Newton–Schulz `X`.
+  - `"host64"` (opt-in): `X`, the transforms and the energy in float64 on the
+    host, from S / X / F as given. Only the loop and its idempotency check
+    run in F's dtype on F's device, and `result.X` is the float64 host `X`.
+    It costs four host float64 n³ products per call.
+  - `"auto"` (default): `"device"` for float32 F on a device with S or X
+    given, else `"native"`, so CPU and float64 runs are unchanged.
+
+  The energy `tr(P'F')` is accumulated in float64 in every mode (row sums in
+  F's dtype, n values to the host), so it is not rounded to fp32's spacing at
+  |E| (6e-5 at |E| = 600).
+
+  Why `"device"` is the default. On Trn2 in window 9 (sp2, one logical core,
+  host `eigh` on 2 vCPUs, synthetic spectra with κ(S) = 1e4), the fp32 loop
+  alone was 29–54× faster than host fp64 `eigh` at n = 2048 / 3508. With
+  `"host64"`, the previous default, it was only 2.8× end to end, because its
+  host products took 3.9 of the 4.2 s per call at 3508. Its first call, which
+  also runs host Newton–Schulz, took 7.3 / 34 s against `eigh`'s 2.6 / 12 s.
+
+  | n | loop alone (s) | `"host64"` end to end (s) | `"host64"` first call (s) | host fp64 `eigh` (s) |
+  |---|---|---|---|---|
+  | 1024 | 0.061 | 0.165 | 0.96 | 0.355 |
+  | 2048 | 0.090 | 0.942 | 7.30 | 2.634 |
+  | 3508 | 0.221 | 4.226 | 34.45 | 12.006 |
+
+  `"native"` lost about 3 digits of energy there (2.9e-3 to 3.2e-3 Ha). On
+  the CPU nearly all of that comes from its fp32 Newton–Schulz `X`: the same
+  `X` with float64 transforms is as far off. `"device"` corrects exactly that
+  part. Per call it adds four fp32 products to the loop, so it should cost
+  about the loop's time. CPU fp32 estimates, sp2, E err in Ha against host
+  fp64 `eigh`, fp32 F and float64 S, `scripts/bench_purification.py --dtype float32`:
+
+  | n | case | `"native"` | `"device"` | `"host64"` | `fp32orth` arm (fp64 F, loop only) |
+  |---|---|---|---|---|---|
+  | 1024 | gapped | 6.8e-3 | 5.9e-5 | 3.0e-5 | 1.2e-5 |
+  | 1024 | small | 6.8e-3 | 9.4e-5 | 1.5e-5 | 1.0e-5 |
+  | 2048 | gapped | 2.9e-2 | 3.2e-4 | 1.2e-4 | 3.2e-5 |
+  | 2048 | small | 2.8e-2 | 5.5e-4 | 1.2e-5 | 3.9e-5 |
+  | 3508 | gapped | 1.4e-1 | 2.8e-4 | 2.7e-4 | 1.8e-4 |
+  | 3508 | small | 1.4e-1 | 1.6e-5 | 2.2e-4 | 1.9e-4 |
+
+  The density error of `"device"` is within 1.2–4.2× of `"host64"`'s (P rel
+  1.0e-4 to 8.2e-4 against 2.4e-5 to 6.7e-4). This Mac's fp32 GEMM is
+  pessimistic. It is about 10× less accurate than exact products accumulated
+  in fp32 per 128-row block, and `"native"` on Trn2 was 10–45× more accurate
+  than on this CPU. With that blocked product as the GEMM, `"device"` and
+  `"host64"` agree within 1–3× at n = 1024 / 2048 (2.6e-5 to 7.5e-5 against
+  1.4e-5 to 8.1e-5 Ha). The window-10 bench measures the device itself.
+- In an SCF, X depends only on the geometry. Pass S on the first iteration
+  and `X=result.X` on every later one, or build X once with
+  `trnsolver.orthogonalizer(S).X`:
+
+  ```python
+  r = trnsolver.density_purification(F, S64, n_occ=n_occ, method="sp2")
+  X = r.X  # on F's device, in F's dtype ("device"); float64 on the host ("host64")
+  while not converged:
+      F = fock(r.P)
+      r = trnsolver.density_purification(F, X=X, n_occ=n_occ, method="sp2")
+  ```
+
+  The transforms stay in the call, since F changes every iteration. A host
+  float64 `X` passed to `"device"` is cast and copied to the device on every
+  call; `result.X` from a `"device"` call is already there.
+- Compiling: the loop (`matfun._purify_fixed`) traces to one graph under
+  `torch.compile(fullgraph=True)`, but on Trn2 that pays only at n ≤ 1024
+  (sp2, gapped: 0.0165 s compiled at 512; 0.041 s compiled against 0.062–0.068
+  s eager at 1024). At 2048 the compiled loop was slower (0.121 against 0.091 s
+  eager), at 3508 at parity, and the cold compile ran past 19 minutes at both.
+  `density_purification` runs eagerly; compile the loop yourself only for
+  n ≤ 1024.
+- Returns a `PurificationResult`: `P` (the AO projector `X P' Xᵀ`, so
+  `PSP = P`, `tr(PS) = n_occ`; the closed-shell density is `2P`), `P_orth`,
+  `X`, `energy = tr(PF)`, `idempotency_error = ‖P'² − P'‖_F`,
+  `trace_error = |tr P' − n_occ|`, `history` (`tr(P' − P'²)` at the start of
+  each iteration, free of extra products), `iters`, `ns_iters`, `ns_residual`
+  (with `"device"`: `‖XᵀSX − I‖_F/√m` of the corrected float64 `X`, before
+  rounding to F's dtype), `x_refinements`.
+- `iters` defaults to 80. Iterations to `tr(P' − P'²) < 1e-10` in fp64 on the
+  synthetic spectra of `scripts/bench_purification.py` (core levels to −20,
+  valence band, virtuals to +8; n = 64 / 512 / 1024 / 2048):
+
+  | gap | canonical | SP2 |
+  |---|---|---|
+  | 0.5 | 27 / 30 / 32 / 33 | 35 / 39 / 40 / 42 |
+  | 1e-2 | 42 / 57 / 63 / 69 | 55 / 58 / 60 / 62 |
+  | 1e-6 | 66 / 99 / 123 / >150 | 97 / 105 / 108 / 113 |
+
+  SP2 takes about one product per iteration where canonical takes two, and
+  its count barely grows with n.
+
+### `precision=`
+
+Each product goes through a spec, per iteration:
+
+| spec | product |
+|---|---|
+| `None`, `"native"` | `torch.matmul` in the iterate's dtype |
+| `"fp32"` | operands cast to fp32, result cast back |
+| `"fp64"`, `"ozaki1"`, `"ozaki2"` | `trnblas.gemm_fp64(scheme=...)`, result cast back |
+| dict | `trnblas.gemm_fp64(**spec)`, e.g. `{"scheme": "ozaki2", "moduli": 14}` |
+| callable | `(A, B) -> C` |
+| list of the above | entry k for iteration k, the last entry after the end and for the transforms |
+
+The iterate stays in the input dtype: low precision only enters as split
+pieces inside `gemm_fp64`, never as the working precision (trnsci/trnsci#176).
+A staged schedule such as `["fp32"] * 20 + ["ozaki1"]` (the TPU DFT precedent,
+arXiv 2202.01255, ran fp32 iterations, then fp64-emulated ones) restores fp64
+idempotency, but the occupied subspace keeps the O(fp32) rotation of the early
+stage: at gap 0.5 the density error is 4e-6 / 2e-5 / 1e-4 at n = 256 / 1024 /
+2048, while the energy error (second order in the rotation) is 1e-11 / 3e-10
+/ 8e-9 relative. The SCF's own iterations
+remove that rotation; a single purification does not.
+
 ## Backend notes
 
 Householder tridiagonalization is n − 2 dependent BLAS-2 steps and leaves the Tensor Engine idle (#48). A parallel-ordered Jacobi step rotates n/2 disjoint pairs at once, so a batch of matrices advances in lockstep with no long dependency chain. In the kernel the Tensor Engine applies the step's partner permutation (an exact matmul shared by every tile) and the Vector Engine applies the rotations. For measurements see #48; the fair CPU baseline splits the batch across the same threads, which is 1.6–5.8× faster than one batched `torch.linalg.eigh` call (#54, v0.19.0).
