@@ -441,9 +441,12 @@ def test_transforms_device(problems, method):
     assert orth < 1e-6 and orth_nat > 30 * orth, (orth, orth_nat)
     # The energy against native depends on the host's fp32 GEMM (this Mac's:
     # 70x better; one with exact products and fp32 accumulation: level at
-    # n = 1024), so only an absolute bound here.
+    # n = 1024), so only an absolute bound here. MKL's AVX-512 sgemm (Xeon
+    # Platinum 8488C, the trn2 host, and some CI runners) gives 9.1e-7
+    # (canonical) and 6.0e-7 (sp2); the Mac gives 3.5e-8 and 9.7e-8. 2e-6 is
+    # about 17 fp32 ulps (trnsolver#164).
     E_rel = abs(r.energy - E_ref) / abs(E_ref)
-    assert E_rel < 5e-7, E_rel
+    assert E_rel < 2e-6, E_rel
     # A later SCF iteration: X=result.X skips Newton-Schulz and the host
     # correction, and is then the same computation as "native" with that X.
     r2 = density_purification(F.float(), X=r.X, transforms="device", **kw)
