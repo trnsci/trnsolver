@@ -98,7 +98,8 @@ idle; batched on device it still lost to CPU LAPACK (#48).
 
 - `torch>=2.1` — tensor operations and CPU fallback
 - `numpy>=1.24` — test reference
-- `trnblas>=0.14` — `trnblas.fp64` for `reduction="ff"` / `"exact"` / `"auto"`
+- `trnblas>=0.16` — `trnblas.fp64` for `reduction="ff"` / `"exact"` / `"auto"`
+  (`dot_cols` / `nrm2_cols`, 0.16, batch `cg_block`'s columns into one launch)
 - `neuronxcc` — NKI kernels (optional, only on Neuron hardware)
 
 ## Development

@@ -106,6 +106,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Rows record the first call and `x_refinements`.
 
+### Changed
+
+- **`cg_block`'s `"ff"` / `"exact"` reductions batch all R columns into one
+  trnblas launch (#159).**
+  - `_ff_cols`, which serves `_cdot`, `_col_norm` and `_cdot_and_norm`, now
+    calls `trnblas.fp64.dot_cols` / `nrm2_cols` (trnblas#145). An
+    iteration's `"ff"` reductions are 3 launches and downloads, not 3R.
+  - Column j is bitwise equal to its own `dot` / `nrm2`, so each block
+    reduction gives the per-column loop's bits. That covers complex blocks
+    too: column j is the (re, im) interleave `_flat_real(X[:, j])` gives,
+    and the transposing copy is gone.
+  - The per-column loop stays as the fallback:
+    - for float64 data;
+    - for trnblas without the column ops;
+    - for an `"exact"` block that the batched exact arm refuses (inf / nan,
+      or a product beyond the fp32 TwoProd range). The loop then applies its
+      per-column fallbacks.
+  - Trn2 window 9, with a box-only patch of this switch (trnsci/trnsci#195):
+    on the GP posterior solve (n = 1e5, R = 33, quiet chip), `"ff"` block CG
+    ran at **1.027× pairwise** with trnblas's `COLS_FREE = 256`, against
+    1.145× for the loop. `sha_X` was identical to the loop's.
+  - Re-timing on the device with released trnblas 0.16, and reconsidering
+    `cg_block`'s `"pairwise"` default, are next.
+- **trnblas >= 0.16 is now required** (runtime and dev extra), for
+  `fp64.dot_cols` / `nrm2_cols`.
+
 ## [0.25.0] — 2026-12-01
 
 ### Added

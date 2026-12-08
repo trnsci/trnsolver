@@ -24,8 +24,10 @@ dependencies = [
     "numpy>=1.24",
     # trnblas.fp64 (first in 0.14.0): the float-float and exact reductions
     # behind cg / gmres / cg_block reduction="ff" / "exact" / "auto"
-    # (trnsci/trnsci#169). trnblas needs only torch and numpy.
-    "trnblas>=0.14",
+    # (trnsci/trnsci#169); 0.16.0 adds fp64.dot_cols / nrm2_cols, one launch
+    # for cg_block's R columns (trnsolver#159). trnblas needs only torch and
+    # numpy.
+    "trnblas>=0.16",
 ]
 
 [project.optional-dependencies]
@@ -62,8 +64,8 @@ dev = [
     "ruff==0.17.3",
     "scipy>=1.11",
     # examples/scf_df_rhf.py (tests/test_scf_df_rhf.py) composes the suite;
-    # trnblas.fp64 (0.14) backs reduction="ff" / "exact".
-    "trnblas>=0.14",
+    # trnblas.fp64 (0.16: dot_cols / nrm2_cols) backs reduction="ff" / "exact".
+    "trnblas>=0.16",
     # trntensor.AuxStream (trntensor#102) streams the DF integrals; first
     # released in trntensor 0.24.0.
     "trntensor>=0.24",
