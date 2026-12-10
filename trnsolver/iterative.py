@@ -640,8 +640,9 @@ def gmres_ir(
         if rel_res < tol:
             break
 
-        # Preconditioned correction RHS (FP32)
-        prec_rhs = apply_prec(r_fp64.to(torch.float32))
+        # Preconditioned correction RHS in the factor dtype: FP32, or FP64 for
+        # float64 input (P, L, U are then float64, and matmul does not promote).
+        prec_rhs = apply_prec(r_fp64.to(A.dtype))
 
         # Inner GMRES: solve prec_matvec(δx) = prec_rhs using the callable interface
         dx, inner_iters, _ = gmres(

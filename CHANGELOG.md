@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`gmres_ir` with float64 input no longer raises on an outer correction
+  step (#167).** The correction right-hand side was cast to float32 while
+  `P, L, U` stay float64 for float64 input, so `P.T @ v` mixed dtypes
+  (`RuntimeError: addmv input tensors must have the same dtype`). On the host
+  the first float64 LU solve usually meets `tol` and the step never ran. On the
+  neuron device it always runs, because device float64 computes at fp32
+  precision (#147), and SDK 2.34 rejects the mixed operands. The RHS now takes
+  the factor dtype: float32 for fp32, bf16 and fp16 input, as before, and
+  float64 for float64 input.
+
 ## [0.26.0] — 2026-12-09
 
 ### Added
