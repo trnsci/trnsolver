@@ -22,14 +22,17 @@ def node(name, **params):
 @pytest.mark.parametrize(
     "item,cat",
     [
-        (node("test_dtype", op="cholesky", dt=c64), "complex-linalg"),
+        # SDK 2.34: complex cholesky / eigh / svd / solve / qr / lu work on the device.
+        (node("test_dtype", op="cholesky", dt=c64), None),
+        (node("test_dtype", op="eigh_generalized", dt=c64), None),
         (node("test_dtype", op="eigh_generalized", dt=c128), "complex-linalg"),
         (node("test_dtype", op="schur", dt=c128), None),  # real-only: raising is a skip
         (node("test_dtype", op="cholesky", dt=f64), None),
         (node("test_dtype", op="svd", dt=f32), None),
-        (node("test_mixed_real_complex", op="solve"), "complex-linalg"),
+        (node("test_mixed_real_complex", op="solve"), None),
         (node("test_mixed_real_complex", op="eigh_generalized"), None),
         (node("test_eigh_randomized_dtype", dt=c128), "complex-linalg"),
+        (node("test_eigh_randomized_dtype", dt=c64), None),
         (node("test_eigh_randomized_dtype", dt=f64), None),
         (node("test_cg", n=129, tol=1e-10, M="jacobi", callable_A=False, x0=False), "device-fp64"),
         (node("test_gmres_ir", n=1, kw={}), "device-fp64"),

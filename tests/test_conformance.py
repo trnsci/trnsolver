@@ -288,7 +288,8 @@ KNOWN: dict[str, pytest.MarkDecorator] = {}  # filled in next to each case table
 DEVICE_KNOWN = {
     "complex-linalg": (
         "trnsci/trnsolver#98",
-        "complex cholesky/eigh/svd/solve/qr/lu are unsupported on the neuron device",
+        "complex128 eigh_generalized / eigh_randomized fail on the neuron device "
+        "(the other complex decompositions work on SDK 2.34)",
     ),
     "device-fp64": (
         "trnsci/trnsolver#147",
@@ -322,13 +323,12 @@ def _device_known_category(node) -> str | None:
     cs = getattr(node, "callspec", None)
     p = cs.params if cs is not None else {}
     dt = p.get("dt")
+    # SDK 2.34 (the floor since trnsci/trnsci#205): complex cholesky / eigh /
+    # svd / solve / qr / lu work on the device; window 10.5 left these two.
     if name == "test_dtype":
-        return "complex-linalg" if dt.is_complex and p["op"] not in REAL_ONLY else None
-    if name == "test_mixed_real_complex":
-        # eigh_generalized may raise (an accepted skip); solve / solve_spd fail.
-        return "complex-linalg" if p["op"] in ("solve", "solve_spd") else None
+        return "complex-linalg" if p["op"] == "eigh_generalized" and dt == C128 else None
     if name == "test_eigh_randomized_dtype":
-        return "complex-linalg" if dt is not None and dt.is_complex else None
+        return "complex-linalg" if dt == C128 else None
     if name in _FP64_WHOLE_TESTS:
         return "device-fp64"
     if name == "test_noncontiguous":

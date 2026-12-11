@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Device conformance: with the suite's floor at SDK 2.34 (#170), the
+  `complex-linalg` `DEVICE_KNOWN` category covers only the two cases that
+  still fail on the device, `test_dtype[eigh_generalized-complex128]` and
+  `test_eigh_randomized_dtype[complex128]`. Complex cholesky / eigh / svd /
+  solve / qr / lu passed on the device in window 10.5 (39 of 41 cases). The
+  narrowed rules match that run case for case at LNC 2 and 1 (62 xfailed,
+  0 XPASS) (#173).
+
 ## [0.27.0] — 2026-12-11
 
 ### Changed
