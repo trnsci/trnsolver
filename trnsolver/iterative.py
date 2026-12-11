@@ -287,7 +287,7 @@ def cg(
             rounded dot (trnblas.fp64's integer arm; at most 1.5x ``"ff"``'s
             cost through n = 1e6). Every mode but ``"device"`` gives the
             same result at any LNC split. ``"ff"``, ``"exact"`` and
-            ``"auto"`` use trnblas >= 0.14 (a runtime dependency). ``None``
+            ``"auto"`` use trnblas >= 0.16 (a runtime dependency). ``None``
             reads ``TRNSOLVER_CG_REDUCTION``. Host tensors are multiplied in
             float64 in the pairwise / host64 / device modes; ``"ff"`` /
             ``"exact"`` take the working dtype on both sides.
@@ -640,8 +640,9 @@ def gmres_ir(
         if rel_res < tol:
             break
 
-        # Preconditioned correction RHS (FP32)
-        prec_rhs = apply_prec(r_fp64.to(torch.float32))
+        # Preconditioned correction RHS in the factor dtype: FP32, or FP64 for
+        # float64 input (P, L, U are then float64, and matmul does not promote).
+        prec_rhs = apply_prec(r_fp64.to(A.dtype))
 
         # Inner GMRES: solve prec_matvec(δx) = prec_rhs using the callable interface
         dx, inner_iters, _ = gmres(

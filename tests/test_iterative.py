@@ -365,6 +365,23 @@ class TestGmresIr:
         # More outer iterations → residual no worse (may already converge in 1)
         assert res_5 <= res_1 + 1e-12
 
+    def test_float64_correction_step(self):
+        """float64 input through an outer correction step: no dtype mix.
+
+        P, L, U are float64 for float64 input, so the correction RHS must be
+        float64 too. On the host the first float64 LU solve usually meets
+        ``tol`` and the loop exits before the correction step; tol=1e-30 forces
+        it (on the neuron device float64 computes at fp32 precision, so the
+        correction step always runs).
+        """
+        torch.manual_seed(5)
+        n = 12
+        A = torch.randn(n, n, dtype=torch.float64) + n * torch.eye(n, dtype=torch.float64)
+        b = torch.randn(n, dtype=torch.float64)
+        x, _iters, res = trnsolver.gmres_ir(A, b, tol=1e-30, max_outer=2)
+        assert x.dtype == torch.float64
+        assert res < 1e-12, f"float64 residual {res:.2e}"
+
     def test_fp64_residual_better_than_fp32(self):
         """FP64 outer residual captures errors invisible to FP32."""
         torch.manual_seed(3)
