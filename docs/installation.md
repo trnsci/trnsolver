@@ -9,14 +9,14 @@ pip install trnsolver
 ## With Neuron hardware support
 
 ```bash
-# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.33+)
+# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.34+)
 pip install "trnsolver[torchneuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 
 # Trn1 / PyTorch-XLA lineage
 pip install "trnsolver[neuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 ```
 
-`[torchneuron]` pins `torch>=2.14`, `torch-neuronx>=2.14` and `nki>=0.6`
+`[torchneuron]` pins `torch>=2.14`, `torch-neuronx>=2.14` and `nki>=0.8.0`
 (torch-neuronx 2.14 requires Python ≥ 3.12). `[neuron]` is the XLA lineage.
 
 ### Two Neuron PyTorch lineages
@@ -26,7 +26,7 @@ kernels on whichever one is installed:
 
 | Lineage | Instances | Stack | Kernel dispatch |
 |---|---|---|---|
-| TorchNeuron (native) | Trn2, Trn3 | Neuron SDK 2.33+, Python ≥ 3.12, `torch` 2.14, `torch-neuronx` 2.14.* | Each kernel is a PyTorch custom op (`torch.ops.trnsolver.matvec`, `rank2_update`, `matmul`, `matmul_fp32out`, `apply_reflectors`, `jacobi_sweeps`, `jacobi_block`) registered with `torch_neuronx.nki_op`; tensors live on `device="neuron"`. |
+| TorchNeuron (native) | Trn2, Trn3 | Neuron SDK 2.34+, Python ≥ 3.12, `torch` 2.14, `torch-neuronx` 2.14.* | Each kernel is a PyTorch custom op (`torch.ops.trnsolver.matvec`, `rank2_update`, `matmul`, `matmul_fp32out`, `apply_reflectors`, `jacobi_sweeps`, `jacobi_block`) registered with `torch_neuronx.nki_op`; tensors live on `device="neuron"`. |
 | PyTorch/XLA | Trn1 (also Inf2) | `torch-neuronx` 2.9 lineage, `torch_xla` | Unchanged: kernels run on the `torch_xla` device. |
 
 Selection is automatic, on the first kernel launch:
@@ -103,7 +103,7 @@ pytest tests/ -v
 - Python >= 3.10
 - PyTorch >= 2.1
 - NumPy >= 1.24
-- Trainium hardware (optional): `[torchneuron]` — `torch>=2.14`, `torch-neuronx>=2.14`, `nki>=0.6`, Python ≥ 3.12; or `[neuron]` (XLA lineage) — `nki>=0.3.0`, `neuronxcc>=2.24`, `torch-neuronx>=2.9`
+- Trainium hardware (optional): `[torchneuron]` — `torch>=2.14`, `torch-neuronx>=2.14`, `nki>=0.8.0`, Python ≥ 3.12; or `[neuron]` (XLA lineage) — `nki>=0.3.0`, `neuronxcc>=2.24`, `torch-neuronx>=2.9`
 
 ## Hardware compatibility
 
