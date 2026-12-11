@@ -11,7 +11,7 @@ trnsolver-specific version of the suite-wide guide at
 | Mode | Trigger | When to use |
 |------|---------|-------------|
 | **PyTorch fallback** | `HAS_NKI = False` (non-Neuron host), or an exception in the NKI path gets caught | Laptops, GPUs, CI's `ubuntu-latest` test matrix — the default for anyone without Neuron installed |
-| **NKI hardware, native** | `HAS_NKI = True` + TorchNeuron `torch_neuronx` (has `nki_op`) + a `neuron` device. Kernel runs as a `trnsolver::` custom op on `device="neuron"` | Trn2/Trn3 on Neuron SDK 2.33+. Set `NKI_ENABLE_TRACE_CACHE=0` with an editable install. |
+| **NKI hardware, native** | `HAS_NKI = True` + TorchNeuron `torch_neuronx` (has `nki_op`) + a `neuron` device. Kernel runs as a `trnsolver::` custom op on `device="neuron"` | Trn2/Trn3 on Neuron SDK 2.34+. Set `NKI_ENABLE_TRACE_CACHE=0` with an editable install. |
 | **NKI hardware, XLA** | `HAS_NKI = True` + `torch_xla` installed (and the native path unavailable). Kernel runs through `torch_xla` → NEFF compile → NeuronCore | Trn1; real perf numbers, final validation |
 | **NKI simulator** | `TRNSOLVER_USE_SIMULATOR=1` + `HAS_NKI = True`. Kernel runs through `nki.simulate(kernel)(numpy_args)` on CPU | Fast correctness iteration during kernel design |
 
