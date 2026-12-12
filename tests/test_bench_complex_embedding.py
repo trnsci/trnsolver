@@ -154,12 +154,15 @@ def test_run_records_an_error_and_continues(tmp_path, monkeypatch):
 
 def test_cli_end_to_end_cpu(tmp_path):
     out = tmp_path / "bench.json"
+    # -P (no script directory on sys.path), as on the device, is Python 3.11+.
+    safe_path = ["-P"] if sys.version_info >= (3, 11) else []
     proc = subprocess.run(
-        [sys.executable, "-P", SCRIPT, "--device", "cpu", "--n", "12", "20", "--reps", "1"]
+        [sys.executable, *safe_path, SCRIPT, "--device", "cpu", "--n", "12", "20", "--reps", "1"]
         + ["--json", str(out)],
         capture_output=True,
         text=True,
         check=True,
+        cwd=tmp_path,
     )
     lines = [json.loads(s[7:]) for s in proc.stdout.splitlines() if s.startswith("RESULT ")]
     # per n: eigh x {rand, degen} and solve_spd, inv_sqrt_spd x {rand}, each x 4 routes

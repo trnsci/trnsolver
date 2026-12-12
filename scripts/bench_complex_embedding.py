@@ -119,6 +119,8 @@ cut-off run keeps its data. One ``RESULT {json}`` line per (op, route, n,
 case); ``row_wall_s`` is the row's wall time (paths, checks, frees) and
 ``setup_s`` the case's host setup (matrices and references).
 
+``python -P`` (Python 3.11+) keeps the script's directory off sys.path.
+
     python -P scripts/bench_complex_embedding.py --device cpu --n 64 128 --reps 1
     python -P scripts/bench_complex_embedding.py --device neuron --n 500 \\
         --routes native64 native128 embed32 --json cx_500.json
