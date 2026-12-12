@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/bench_complex_embedding.py`, a device bench for #98. It times
+  complex self-adjoint `eigh`, `solve_spd` and `inv_sqrt_spd` four ways:
+  native complex64 and complex128, the real 2n × 2n embedding in float32 on
+  the device, and the float64 embedding with every O(n³) product through
+  `trnblas.gemm_fp64`. Each route runs through trnsolver's API and through
+  the raw torch ops it routes to. Accuracy is checked on the host against
+  complex128 `torch.linalg.eigh` / `solve`, including subspace angles for
+  exactly degenerate clusters. The helper that recovers H's eigenpairs from
+  the embedding's stays in the script for now; it is not public API. CPU
+  tests: `tests/test_bench_complex_embedding.py`. Device numbers come from
+  the next window.
+
 ### Changed
 
 - Device conformance: with the suite's floor at SDK 2.34 (#170), the
