@@ -1096,3 +1096,28 @@ def test_fp64_require_nki_leaves_host_float64_and_pytorch(monkeypatch):
     monkeypatch.setattr(dispatch, "_NEURON_DEVICE", "neuron")  # CPU is the host again
     torch.testing.assert_close(trnsolver.solve_spd(A, B), want, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(trnsolver.pinv(A), torch.linalg.inv(A), rtol=1e-10, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# #176: host results go back to the device contiguous. A non-contiguous
+# (column-major) 8-byte host-to-neuron copy is ~8 us per element on SDK 2.34.
+# `.to(device)` preserves a dense tensor's strides, so the meta device shows
+# whether the upload would have been strided.
+
+
+@pytest.mark.parametrize("dt", [torch.float64, torch.complex128])
+def test_fp64_to_device_uploads_contiguous(dt):
+    t = torch.randn(7, 5, dtype=dt).T  # column-major, like a LAPACK result
+    assert not t.is_contiguous()
+    assert not t.to("meta").is_contiguous()  # what the old upload did
+    assert dispatch._fp64_to_device(t, torch.device("meta")).is_contiguous()
+    out = dispatch._fp64_to_device(t, torch.device("cpu"))
+    assert out.is_contiguous() and out.dtype == dt
+    assert torch.equal(out, t)
+
+
+def test_fp64_to_device_keeps_gradient():
+    t = torch.randn(6, 4, dtype=torch.float64, requires_grad=True)
+    out = dispatch._fp64_to_device(t.T, torch.device("cpu"))
+    out.sum().backward()
+    assert torch.equal(t.grad, torch.ones_like(t))
