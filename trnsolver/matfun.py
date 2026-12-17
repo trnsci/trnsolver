@@ -412,6 +412,19 @@ def _sp2(Fo, n_occ, iters, gemm_k, emin, emax):
     Each step is P^2 or 2P - P^2, whichever trace is closer to n_occ; tr(P^2)
     = ||P||_F^2 for symmetric P, so the choice needs no extra product. The
     choice is a torch.where on 0-d tensors (no host branch).
+
+    The last two of ``iters`` steps take a fixed branch, 2P - P^2 and then
+    P^2 (#164). Past convergence, rounding decides the trace test, and a run
+    of the same branch doubles the error on one side of the spectrum at every
+    step. So ``||P^2 - P||_F`` does not settle at its rounding floor. It
+    jumps by up to two orders of magnitude at iterations that depend on the
+    GEMM's rounding. CPU fp32, n = 1024, gapped: 1.0e-3 at iteration 92 of
+    120 with Accelerate's sgemm, and 1.9e-3 at 114 with 16-wide fp32
+    k-blocks, against a floor of 1e-6 to 1e-5. The fixed pair squares the
+    error at both ends of the spectrum, e -> (2e - e^2)^2 ~ 4e^2 near 0 and
+    e -> 2e^2 - e^4 near 1. A converged loop therefore ends at the floor,
+    whatever iteration it stops at. Same product count, no host branch.
+    With ``iters = 1`` the one step is P^2.
     """
     m = Fo.shape[-1]
     eye = torch.eye(m, dtype=Fo.dtype, device=Fo.device)
@@ -422,8 +435,13 @@ def _sp2(Fo, n_occ, iters, gemm_k, emin, emax):
         tr = torch.diagonal(P).sum()
         tr2 = torch.diagonal(P2).sum()
         hist.append(tr - tr2)
-        square = (tr2 - n_occ).abs() < (2.0 * tr - tr2 - n_occ).abs()
-        P = _sym(torch.where(square, P2, 2.0 * P - P2))
+        if k == iters - 2:
+            P = _sym(2.0 * P - P2)
+        elif k == iters - 1:
+            P = _sym(P2)
+        else:
+            square = (tr2 - n_occ).abs() < (2.0 * tr - tr2 - n_occ).abs()
+            P = _sym(torch.where(square, P2, 2.0 * P - P2))
     return P, hist
 
 
