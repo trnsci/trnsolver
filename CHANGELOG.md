@@ -17,6 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   narrowed rules match that run case for case at LNC 2 and 1 (62 xfailed,
   0 XPASS) (#173).
 
+### Fixed
+
+- **`scripts/bench_gp_precond.py`: the GP input `y` is the same in every process**
+  (#163). On the trn2 host, the first float64 `torch.cos` call in a process (MKL
+  vector math) at 2 threads gave a different `y` in 8 of 31 fresh processes. A
+  cross-run `sha_X` comparison could then blame the solver for a changed input.
+  - `synthetic_field` now builds its outputs at 1 torch thread and restores the
+    caller's count afterwards.
+  - Window 10 found that 1 thread reproduces the modal 2-thread `y` bit for bit,
+    so the recorded `sha_X` references stay valid.
+  - Every RESULT row now carries `sha_B`, the hash of B's column 0 (`y` in
+    float32).
+  - The new `setup` subcommand builds and hashes the input alone, and needs only
+    torch.
+
 ## [0.27.0] — 2026-12-11
 
 ### Changed

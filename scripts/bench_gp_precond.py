@@ -24,6 +24,7 @@ sha_X across runs only when sha_B matches.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -39,9 +40,30 @@ except ImportError:  # `setup` (the host input alone, #163) needs only torch
 
 import trnsolver
 
-# synthetic_field and _rademacher: verbatim from trnsci/trnsci examples/gp_regression
-# (PR #117), so the data are bit-identical to the #117 runs.
+# synthetic_field and _rademacher: from trnsci/trnsci examples/gp_regression (PR #117),
+# with the build pinned to 1 torch thread (#163), so the data are bit-identical to the
+# #117 runs and to the modal y of windows 9 and 10.
 _RFF_BLOCK = 16384
+
+
+@contextlib.contextmanager
+def _one_thread():
+    """Run the block at 1 torch thread, then restore the caller's count (#163).
+
+    On the trn2 host (AVX-512, torch +cpu with MKL), the first float64 torch.cos
+    call in a process goes through MKL's vector math and, at 2 threads, gave a
+    different y in 8 of 31 fresh processes. At 1 thread (or MKL_CBWR=COMPATIBLE)
+    20 of 20 were identical, and 1 thread reproduces the modal 2-thread y bit for
+    bit; CBWR changes y and every other host MKL path in the run. addmm and the
+    GEMV were bitwise stable either way. torch.set_num_threads also sets MKL's
+    thread count.
+    """
+    prev = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(prev)
 
 
 def synthetic_field(
@@ -60,7 +82,8 @@ def synthetic_field(
     f(x) = sum_k a_k cos(w_k . x + b_k), w_k ~ N(0, I / l^2), b_k ~ U(0, 2 pi),
     a_k ~ N(0, 2 s / features): random Fourier features, whose covariance
     tends to s * exp(-|x - x'|^2 / (2 l^2)) as features grows. y = f(X) + eps,
-    eps ~ N(0, noise). float64 on the host.
+    eps ~ N(0, noise). float64 on the host, built at 1 torch thread so that y is
+    bitwise the same in every process (#163).
     """
     g = torch.Generator().manual_seed(seed)
     W = torch.randn(features, d, generator=g, dtype=torch.float64) / lengthscale
@@ -75,10 +98,11 @@ def synthetic_field(
             out[i : i + _RFF_BLOCK] = torch.cos(torch.addmm(b, P[i : i + _RFF_BLOCK], W.T)) @ a
         return out
 
-    X = torch.rand(n, d, generator=g, dtype=torch.float64)
-    Xt = torch.rand(n_test, d, generator=g, dtype=torch.float64)
-    y = f(X) + math.sqrt(noise) * torch.randn(n, generator=g, dtype=torch.float64)
-    return X, y, Xt, f(Xt)
+    with _one_thread():
+        X = torch.rand(n, d, generator=g, dtype=torch.float64)
+        Xt = torch.rand(n_test, d, generator=g, dtype=torch.float64)
+        y = f(X) + math.sqrt(noise) * torch.randn(n, generator=g, dtype=torch.float64)
+        return X, y, Xt, f(Xt)
 
 
 def _sha(t: torch.Tensor) -> str:

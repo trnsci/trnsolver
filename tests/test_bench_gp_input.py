@@ -1,7 +1,13 @@
 """CPU tests for the host input of scripts/bench_gp_precond.py (#163).
 
 On the trn2 host (AVX-512, torch +cpu with MKL), the first float64 torch.cos
-call in a process gave a different y in 8 of 31 fresh processes at 2 threads.
+call in a process gave a different y in 8 of 31 fresh processes at 2 threads,
+and in 0 of 20 at 1 thread. The bench now builds the input at 1 thread.
+
+Apple-silicon torch has no MKL, so there the cross-process test passes with or
+without the fix; x86 Linux wheels (CI) use MKL. The thread test checks the
+mechanism on every host: torch.cos runs at 1 thread, and the caller's count
+comes back afterwards.
 """
 
 import json
@@ -19,6 +25,38 @@ sys.path.insert(0, SCRIPTS)
 import bench_gp_precond as bench  # noqa: E402
 
 N = 20000  # two RFF blocks of X, one of X_test
+
+
+@pytest.fixture
+def two_threads():
+    prev = torch.get_num_threads()
+    torch.set_num_threads(2)
+    yield
+    torch.set_num_threads(prev)
+
+
+def test_synthetic_field_runs_cos_at_one_thread(two_threads, monkeypatch):
+    seen = []
+    cos = torch.cos
+
+    def spy(x):
+        seen.append(torch.get_num_threads())
+        return cos(x)
+
+    monkeypatch.setattr(torch, "cos", spy)
+    bench.synthetic_field(N, 3, n_test=100)
+    assert seen == [1, 1, 1]
+    assert torch.get_num_threads() == 2
+
+
+def test_synthetic_field_restores_threads_on_error(two_threads, monkeypatch):
+    def boom(x):
+        raise RuntimeError("cos")
+
+    monkeypatch.setattr(torch, "cos", boom)
+    with pytest.raises(RuntimeError, match="cos"):
+        bench.synthetic_field(N, 3, n_test=100)
+    assert torch.get_num_threads() == 2
 
 
 def test_setup_sha_B_identical_across_processes():
