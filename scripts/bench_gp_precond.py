@@ -11,10 +11,14 @@ Needs trnsparse (>= the #104 multicore kernel_matmul).
   python scripts/bench_gp_precond.py gp    --n 1e6           # GP posterior mean (C3)
   python scripts/bench_gp_precond.py conv  --n 1e5 --applies projected --reductions ff \
       --ff-cols loop --maxiter 20 --warm --L-cache L.pt     # #159 A/B: per-column loop
+  python scripts/bench_gp_precond.py setup --n 1e5 --threads 2   # host input only (#163)
 
---cpu runs the same on the CPU (trnsparse pytorch backend).
+--cpu runs the same on the CPU (trnsparse pytorch backend). `setup` builds the
+host input and hashes it, nothing else, and needs only torch.
 
 Output is one JSON line per measurement (prefix RESULT) plus human-readable lines.
+Every RESULT row carries sha_B, the hash of the solve's input (#163): compare
+sha_X across runs only when sha_B matches.
 """
 
 from __future__ import annotations
@@ -27,7 +31,11 @@ import os
 import time
 
 import torch
-import trnsparse
+
+try:
+    import trnsparse
+except ImportError:  # `setup` (the host input alone, #163) needs only torch
+    trnsparse = None
 
 import trnsolver
 
@@ -71,6 +79,19 @@ def synthetic_field(
     Xt = torch.rand(n_test, d, generator=g, dtype=torch.float64)
     y = f(X) + math.sqrt(noise) * torch.randn(n, generator=g, dtype=torch.float64)
     return X, y, Xt, f(Xt)
+
+
+def _sha(t: torch.Tensor) -> str:
+    return hashlib.sha256(t.detach().cpu().contiguous().numpy().tobytes()).hexdigest()[:16]
+
+
+def input_sha(y: torch.Tensor) -> str:
+    """sha_B: the hash of B's column 0, y in float32 as the solve gets it (#163).
+
+    The 32 probe columns come from a seeded int8 draw and were bitwise in every
+    window-10 process; y is the column that moved.
+    """
+    return _sha(y.to(torch.float32))
 
 
 def _rademacher(n: int, p: int, seed: int) -> torch.Tensor:
@@ -211,6 +232,7 @@ def cmd_build(a):
             apply=apply,
             apply_ms=ta * 1e3,
             threads=torch.get_num_threads(),
+            sha_B=input_sha(y),
             **{k: round(v, 2) for k, v in t.items()},
             **info,
         )
@@ -279,6 +301,7 @@ def cmd_conv(a):
             ms_per_iter=round(1e3 * ts / max(1, info["iterations"] + 1), 1),
             apply_ms=round(ta * 1e3, 1),
             rmse=float((mean - ft).pow(2).mean().sqrt()),
+            sha_B=input_sha(y),
             sha_X=hashlib.sha256(sol.detach().cpu().numpy().tobytes()).hexdigest()[:16],
             sha_mean=hashlib.sha256(mean.numpy().tobytes()).hexdigest()[:16],
         )
@@ -350,6 +373,7 @@ def cmd_gp(a):
         true_res=float(info["true_residual"][0]),
         sampled_res=samp,
         rmse=rmse,
+        sha_B=input_sha(y),
         s_per_iter=ts / max(1, info["iterations"] + 1),
         **binfo,
         **{k: v for k, v in t.items()},
@@ -357,9 +381,25 @@ def cmd_gp(a):
     torch.save({"alpha": alpha, "mean": mean}, a.save) if a.save else None
 
 
+def cmd_setup(a):
+    """The host input alone (#163): run in many fresh processes, expect one sha_B."""
+    n = int(a.n)
+    t0 = time.perf_counter()
+    X, y, Xt, ft = synthetic_field(n, 3, noise=a.noise)
+    emit(
+        kind="setup",
+        n=n,
+        threads=torch.get_num_threads(),
+        input_s=round(time.perf_counter() - t0, 2),
+        sha_B=input_sha(y),
+        sha_y=_sha(y),
+        sha_ft=_sha(ft),
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["build", "conv", "gp"])
+    ap.add_argument("cmd", choices=["build", "conv", "gp", "setup"])
     ap.add_argument("--n", type=float, required=True)
     ap.add_argument("--noise", type=float, default=1e-2)
     ap.add_argument("--rank", type=int, default=1024)
@@ -406,6 +446,10 @@ def main():
     a = ap.parse_args()
     if a.threads:
         torch.set_num_threads(a.threads)
+    if a.cmd == "setup":
+        return cmd_setup(a)
+    if trnsparse is None:
+        ap.error(f"{a.cmd} needs trnsparse")
     a.device = "cpu" if a.cpu else "neuron"
     trnsparse.set_backend("pytorch" if a.cpu else "nki")
     if a.ff_cols == "loop":
@@ -413,10 +457,10 @@ def main():
 
         block._ff_cols = block._ff_cols_loop  # the pre-#159 per-column path
     if a.prewarm and a.cmd != "conv":
-        X = synthetic_field(int(a.n), 3, noise=a.noise)[0]
+        X, y = synthetic_field(int(a.n), 3, noise=a.noise)[:2]
         tp, sizes = prewarm(X, a.device, a.block)
         print(f"prewarm: {len(sizes)} shapes {sizes} in {tp:.1f}s", flush=True)
-        emit(kind="prewarm", n=int(a.n), prewarm_s=round(tp, 2), shapes=sizes)
+        emit(kind="prewarm", n=int(a.n), prewarm_s=round(tp, 2), shapes=sizes, sha_B=input_sha(y))
     {"build": cmd_build, "conv": cmd_conv, "gp": cmd_gp}[a.cmd](a)
 
 
