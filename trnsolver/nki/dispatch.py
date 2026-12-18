@@ -483,8 +483,14 @@ def _fp64_to_host(t: torch.Tensor) -> torch.Tensor:
 
 
 def _fp64_to_device(t: torch.Tensor, device: torch.device) -> torch.Tensor:
-    """A host result moved back to the operands' device (differentiable)."""
-    return t.to(device) if t.device == _HOST else t
+    """A host result moved back to the operands' device (differentiable).
+
+    Made contiguous on the host first: LAPACK results (eigenvectors, factors)
+    are often column-major views, and a non-contiguous host-to-neuron copy of
+    an 8-byte dtype costs about 8 us per element on SDK 2.34 (32 s for a
+    2000 x 2000 complex128 ``eigh``, against 23 ms contiguous; #176).
+    """
+    return t.contiguous().to(device) if t.device == _HOST else t
 
 
 def _warn_fp64_host_once(what: str) -> None:
@@ -545,7 +551,7 @@ def _host_callable(f, device: torch.device):
     from the host path: it gets device tensors and hands host tensors back."""
 
     def g(*a):
-        out = f(*(_walk(x, lambda t: t.to(device)) for x in a))
+        out = f(*(_walk(x, lambda t: t.contiguous().to(device)) for x in a))
         return _walk(out, lambda t: t.to(_HOST))
 
     return g

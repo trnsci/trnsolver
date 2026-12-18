@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The float64 host guard makes host results contiguous before moving them
+  back to the neuron device (`_fp64_to_device`, and the arguments the host
+  path hands to a device matvec or preconditioner). LAPACK returns
+  column-major views, and a non-contiguous host-to-neuron copy of an 8-byte
+  dtype cost about 8 us per element on Trn2 with SDK 2.34: 2.1 s at n = 500
+  and 32 s at n = 2000 for a complex128 `eigh`'s eigenvectors, against 1 and
+  23 ms contiguous (#176). Values are unchanged.
+
 ### Changed
 
 - Device conformance: with the suite's floor at SDK 2.34 (#170), the
