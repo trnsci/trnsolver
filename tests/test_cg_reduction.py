@@ -398,15 +398,15 @@ class TestVectorSolvers:
             b = fn()
         return a, b
 
-    def _cg(self, red, n=1500):
+    def _cg(self, red, n=1500, seed=12):
         _, A = _gp(n, noise=1e-1)
-        b = _dev(torch.randn(n, generator=torch.Generator().manual_seed(12)))
+        b = _dev(torch.randn(n, generator=torch.Generator().manual_seed(seed)))
         x, it, res = trnsolver.cg(_vec_op(A.float()), b, tol=1e-6, maxiter=500, reduction=red)
         return _plain(x), it, res, A
 
-    def _gmres(self, red, n=1200):
+    def _gmres(self, red, n=1200, seed=13):
         A = _nonsym(n)
-        b = _dev(torch.randn(n, generator=torch.Generator().manual_seed(13)))
+        b = _dev(torch.randn(n, generator=torch.Generator().manual_seed(seed)))
         x, it, res = trnsolver.gmres(
             _vec_op(A.float()), b, tol=1e-6, maxiter=20, restart=15, reduction=red
         )
@@ -427,10 +427,20 @@ class TestVectorSolvers:
 
     @pytest.mark.parametrize("solver", ["_cg", "_gmres"])
     def test_device_mode_differs(self, solver):
-        # On the host the stand-in's "device" dots are float64, so their
-        # order rarely moves x; the fp32 device norms do move the residual.
-        (xa, _, ra, _), (xb, _, rb, _) = self._both(lambda: getattr(self, solver)("device"))
-        assert not (torch.equal(xa, xb) and ra == rb)
+        # The negative control for test_bitwise_across_layouts: "device" mode
+        # is not layout-invariant. On the host the stand-in's "device" dots
+        # are float64, so for a given right-hand side their order often does
+        # not move x or the residual. Which draws do depends on the host
+        # BLAS and the torch version: under torch 2.16 the single draw this
+        # test used (cg, seed 12) gives the same bits for both layouts. Over
+        # eight draws at least one must differ.
+        def differs(seed):
+            (xa, _, ra, _), (xb, _, rb, _) = self._both(
+                lambda: getattr(self, solver)("device", seed=seed)
+            )
+            return not (torch.equal(xa, xb) and ra == rb)
+
+        assert any(differs(seed) for seed in range(12, 20))
 
     @pytest.mark.parametrize("red", block._REDUCTIONS)
     def test_cg_modes_agree(self, red):
