@@ -326,6 +326,67 @@ def test_sp2_fewer_gemms_than_canonical(problems):
     assert k["sp2"] < 2 * k["canonical"]  # 1 product per SP2 step, 2 per canonical step
 
 
+def _orth_fock32(n, case="gapped"):
+    F, S, n_occ, _ = bp.synthetic_scf(n, bp.CASES[case])
+    w, V = torch.linalg.eigh(S)
+    X = (V * w.rsqrt()) @ V.T
+    return matfun._sym((X.T @ F @ X).float()), n_occ
+
+
+def _noisy_fp32_gemm(seed, c=1.0):
+    """fp32 products with seeded noise of c eps sqrt(k) (|A| |B|): a coarser
+    GEMM than a BLAS sgemm, the same on every host."""
+    g = torch.Generator().manual_seed(seed)
+    eps = torch.finfo(F32).eps
+
+    def gemm(A, B):
+        A64, B64 = A.double(), B.double()
+        err = (A64.abs() @ B64.abs()) * (c * eps * math.sqrt(A.shape[-1]))
+        noise = torch.randn(A.shape[0], B.shape[1], generator=g, dtype=F64)
+        return (A64 @ B64 + err * noise).float()
+
+    return gemm
+
+
+def test_sp2_last_two_steps_are_fixed():
+    # #164: the trace test picks every step but the last two, which are
+    # 2P - P^2 and then P^2.
+    Fo, n_occ = _orth_fock32(64)
+    emin, emax = matfun._gershgorin(Fo)
+    mm = lambda k: torch.matmul  # noqa: E731
+    for K in (2, 3, 40):
+        P0 = (emax * torch.eye(64) - Fo) / (emax - emin)
+        for _ in range(K - 2):  # the trace-tested steps
+            P2 = P0 @ P0
+            tr, tr2 = torch.diagonal(P0).sum(), torch.diagonal(P2).sum()
+            square = (tr2 - n_occ).abs() < (2.0 * tr - tr2 - n_occ).abs()
+            P0 = matfun._sym(torch.where(square, P2, 2.0 * P0 - P2))
+        P1 = matfun._sym(2.0 * P0 - P0 @ P0)
+        P, hist, _, _ = _purify_fixed(Fo, n_occ, "sp2", K, mm, torch.matmul)
+        assert torch.equal(P, matfun._sym(P1 @ P1)), K
+        assert hist.shape == (K,)
+
+
+@pytest.mark.parametrize("gemm", ["noisy", "matmul"])
+def test_sp2_fixed_loop_ends_at_rounding_floor(gemm):
+    # #164: past convergence the trace test is decided by rounding, and a run of
+    # one branch doubles the error on one side of the spectrum each step, so the
+    # loop's end state used to depend on where it stopped. With the seeded noisy
+    # GEMM at n = 128 (seeds 0-5), the old loop's worst K in 40-79 was 6-50x its
+    # median (2.3e-4 to 1.8e-3). The fixed final pair squares the error on both
+    # sides, so every K lands on the floor (2.9e-5, ratio 1.0).
+    Fo, n_occ = _orth_fock32(128)
+    g = _noisy_fp32_gemm(0) if gemm == "noisy" else torch.matmul
+    idem, trace = [], []
+    for K in range(40, 80):
+        _, _, i, t = _purify_fixed(Fo, n_occ, "sp2", K, lambda k: g, g)
+        idem.append(float(i))
+        trace.append(float(t))
+    med = sorted(idem)[len(idem) // 2]
+    assert max(idem) < 3 * med, (max(idem), med)
+    assert max(idem) < 1e-4 and max(trace) < 1e-4, (max(idem), max(trace))
+
+
 def test_staged_precision_energy_quadratic(problems):
     # fp32 products for the first 20 iterations, fp64 after: the late
     # iterations restore idempotency, but the subspace keeps an O(fp32)
