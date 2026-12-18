@@ -16,6 +16,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   solve / qr / lu passed on the device in window 10.5 (39 of 41 cases). The
   narrowed rules match that run case for case at LNC 2 and 1 (62 xfailed,
   0 XPASS) (#173).
+- **`density_purification(method="sp2")`: the last two of the `iters` steps take
+  a fixed branch**, `2P − P²` and then `P²`, instead of the trace test (#164).
+  - **Why:** after convergence, rounding decides SP2's trace test. A run of the
+    same branch doubles the error on one side of the spectrum at every step, so
+    the idempotency error of a fixed loop depended on where it stopped. With CPU
+    fp32 at n = 1024, gapped, it reached 1.0e-3 (Accelerate sgemm) and 1.9e-3
+    (16-wide fp32 k-blocks) at some iteration counts, against a floor of 1e-6 to
+    1e-5. Under `MKL_CBWR=COMPATIBLE`, the trn2 host missed the 1e-3 test
+    tolerance at 2.71e-3.
+  - **Now:** the fixed pair squares the error at both ends of the spectrum. Over
+    every count from 46 to 120, CPU fp32 at n = 256 to 2048 ends at its floor:
+    at most 2.1e-5, against up to 1.9e-3 before.
+  - **What does not change:** the product count, and every history entry but the
+    last. On the test grid, density errors agree to two digits and energy
+    errors stay at the same level, within 1.6x either way.
+  - **What changes:** sp2 results differ in their last bits, so earlier sp2
+    digests and idempotency values don't carry over.
 
 ### Fixed
 
