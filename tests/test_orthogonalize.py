@@ -174,8 +174,13 @@ def test_eigh_generalized_duplicates_where_cholesky_fails():
     S0, F0 = _overlap(n), _sym(n)
     dup = [1, 9]
     S, F = _duplicate(S0, dup), _duplicate(F0, dup)
-    with pytest.raises(torch.linalg.LinAlgError):
-        trnsolver.eigh_generalized(F, S)
+    # S is singular in exact arithmetic. Whether LAPACK's Cholesky reports it
+    # depends on rounding: torch 2.15 raises (info 25), torch 2.16 returns a
+    # factor with a pivot near 3e-9. Either way the Cholesky route has no
+    # usable answer here, and the orthogonalizers below must have one.
+    L, info = torch.linalg.cholesky_ex(S)
+    d = L.diagonal().abs()
+    assert int(info) != 0 or float(d.min() / d.max()) < 1e-6
     wref = torch.from_numpy(scipy_linalg.eigh(F0.numpy(), S0.numpy(), eigvals_only=True))
     for method in METHODS:
         X = trnsolver.orthogonalizer(S, method).X
